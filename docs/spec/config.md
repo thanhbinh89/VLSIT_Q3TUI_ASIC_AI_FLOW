@@ -105,6 +105,7 @@ tb:                               # the dv flow's tb step (docs/spec/dv-flow.md)
   max_turns: 30                   # agent turns per TB stage
   tests_per_agent: 6              # test cases per agent (agents run in parallel)
   parallel: 4                     # test-case agents at once
+  top_sections: null              # regexes on the spec headings tb_top.sv is built from (null: ports, interfaces, clocks / resets, parameters, registers, …)
 
 rtl:                              # the rtl flow's rtl step
   max_fix_attempts: 3             # extra rounds when Q3TUI's own checks (rules, lint, synthesis) still fail
