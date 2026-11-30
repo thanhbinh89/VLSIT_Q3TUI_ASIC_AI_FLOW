@@ -37,4 +37,5 @@ Quy ước testbench (Q3TUI sinh phần còn lại bằng code):
 - Tag `// TC-ID | REQ-ID` ở dòng đầu mỗi block kiểm tra; TC điều kiện theo tham số đọc từ final_config.
 - Không dùng `$fatal` trong TC (để các TC sau vẫn chạy); không phụ thuộc thứ tự TC: mỗi TC tự đưa DUT về trạng thái ban đầu nếu cần.
 Khi xong, trả về tóm tắt (summary) và questions nếu spec mơ hồ (mặc định hợp lý, blocking=true chỉ khi không có mặc định nào chấp nhận được).
+Mỗi question ghi `tc_ids`: các TC phải viết lại khi câu hỏi được trả lời (để trống: các TC được giao cho bạn; `["all"]`: mọi TC).
 <!-- /WRITE_SYSTEM -->

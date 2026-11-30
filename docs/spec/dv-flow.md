@@ -80,6 +80,27 @@ change the expected behavior.
 - **`tb`**: code writes the result macros, the test includes and the runner; the LLM writes `tb_top.sv` and, in groups, the test case files (only its own files); code checks them
   (`task automatic <name>()`, a `` `TC_CHECK ``, the `// TC-001 | REQ-…` first line) and compiles with the tool role `sim` against `src/rtl` (a missing RTL skips the compile, and
   `simulate` then waits). An error inside the RTL is not fixed by the testbench: it is a question. `run.sh` and `filelist.f` are generated.
+  **What makes a file stale** (`plain/inputs.py`; recorded in the step's meta as `top_inputs`, `tc_inputs`, `q_scope`; text compared normalised —
+  white space, table padding, typographic quotes, code / bold marks and a closing full stop do not count):
+  - `tb_top.sv`: the DUT top module, the parameters, the answers that concern it, and the **spec sections it is built from** — those whose
+    heading or a parent heading matches `tb.top_sections` (default: ports, interfaces, pins, signals, clocks, resets, parameters, configurations,
+    registers / CSR / programming model, memory / address map, protocols, buses, interrupts, data formats / encodings, the testbench / verification
+    strategy; numbering is not part of a section's name). A decision written into another section (behaviour, decisions, assumptions) keeps it.
+    When its inputs changed, or for a change request on it alone (`[tb:top]`), it is a small session on the file (`tb_top_change`) with the
+    list of what changed (the sections by name, the parameters, the answers); written in full only the first time, on `--regenerate`, for a change
+    request on the whole step, when it breaks the framework contract, or for a new DUT top.
+  - A test case: its plan entry, the text of its requirements, the parameters and the answers that concern it. After any write of `tb_top.sv`
+    the test cases that use a task, function, signal or macro whose declaration changed or went are written too (`gen.interface_changes`;
+    a body-only change touches none). A scoped change request `[tb:TC-002] …`, a missing file or a failed code check writes it as well.
+  - **What an answer concerns**: each tb question records it (`concerns` in `schemas/questions/tb.json`): the test cases the stage that asked
+    names (`tc_ids`, `["all"]` for every one), else the test cases of that stage's group; a question of tb_top's stage concerns tb_top (and the
+    test cases it names); a compile question everything. A question asked before Q3TUI recorded this concerns tb_top when tb_top's stage
+    asked it, else the test cases its text names, else the test cases of the requirements its text names, else all.
+  - The log says why each file is written (`TC-017: its test plan entry changed; REQ-052 changed`, ``TC-031: uses `axi_wait_aw`, whose
+    declaration in tb_top.sv changed or went``, `TC-044: answer Q-TB19 applies`) and how many test cases are kept.
+  - Records of a Q3TUI before FR-05 (one hash of every spec document's text and every answer: any decision round wrote `tb_top.sv` and every
+    test case again) are taken over when they still match — tried with the answers as they were at each earlier time (`closed_questions`
+    timestamps) — so pinning this version writes nothing by itself; a record that no longer matches is written once, saying so.
 - **`simulate`**: each selected test case runs with `+TC=<id>`; `TC_RESULT <id> PASS|FAIL` (and `TC_DETAIL <id> FAIL: <msg>` for each failed check) is read from the log. No result line is a
   FAIL, never a guess. A failure is a finding about the DUT or the testbench, never a reason to change the expected behavior. A failed test whose log names an input file
   that exists nowhere in the project (a program list, a hex image, a golden-model export; `plain/simulate.missing_inputs`, by code) is **BLOCKED**: it is not triaged, nothing is
@@ -196,7 +217,8 @@ in the last phase of `tb`; a spec / RTL difference is reported as a conformance 
 - `pipeline.step_options.tb.uvm_vip` (the nested group, for what the dialog does not have): `vip` (path, kind, revision, env, config), `standards`, `integration`
   (`rtl_dir`, `top`, `incdirs`, `defines`, `simulator`, `smoke_test`, `param_map`, `port_map`), `semantic.scope` (`smoke` | `all`). The flat options are laid over the
   group (a value set in the dialog wins).
-- `tb:` section of `q3tui.yaml`: `max_fix_attempts` (3), `max_turns` (30), `parallel` (4); the TB tab of the settings dialog. `project.tb_dir` (default `src/tb`).
+- `tb:` section of `q3tui.yaml`: `max_fix_attempts` (3), `max_turns` (30), `parallel` (4); the TB tab of the settings dialog. `top_sections` (a list of
+  regular expressions on the spec headings tb_top is built from; unset: the built-in list, see "What makes a file stale"). `project.tb_dir` (default `src/tb`).
 - **The simv is the RTL as it is now** (plain). The RTL is an input of `tb` (its writers never see it — `deny_dirs` — and skip their LLM stages by their own hashes, which
   leave the RTL out): a changed RTL makes `tb` stale and compiles it again, without writing the testbench again. Each compile that passes stamps the sources it was built
   from (`build/sim/tb/compiled.json`: the hash of the RTL filelist's files and of `src/tb/`); `simulate` compiles again first when they changed since (an RTL changed by

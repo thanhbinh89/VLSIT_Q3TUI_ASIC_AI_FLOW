@@ -259,6 +259,14 @@ The answer becomes a `[decision]` change request on the owner step, which update
   goes back to update that step (an LLM patch of only the affected sections) before it
   continues — the documents always say what was decided. Unchanged steps in between are
   skipped; the asking step is rebased, not rebuilt.
+- **The cost of a round.** A step after the target whose inputs the decision changed still
+  runs, and updates only what the decision touched. The dv flow's `tb` after a tb → spec
+  round: `tb_top.sv` is kept unless a spec section it is built from, a parameter or an
+  answer about it changed (then a small session on it), and only the test cases whose plan
+  entry, requirements or answers changed, or that use a declaration of `tb_top.sv` that
+  changed, are written ([dv-flow.md](dv-flow.md) "What makes a file stale"). On FX1B's `dma`
+  (63–69 test cases) that is 18, 24 and 37 test cases plus those using what a small
+  session changes, where every round wrote 42–54 of them before (FR-05).
 - **Blocking** gap questions cannot be approved away with a default: answer them, or
   approve with force.
 - **Review kept.** When a run of the target step is caused only by such decisions, its

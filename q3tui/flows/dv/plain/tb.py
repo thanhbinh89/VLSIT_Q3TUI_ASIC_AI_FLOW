@@ -8,10 +8,16 @@ see src/rtl or src/sva (deny_dirs); the RTL is used by code for the compile chec
 Code: the TC ↔ REQ bookkeeping, REQ coverage (an uncovered REQ is always reported — a blocking question when it cannot be
 fixed), conditional test cases by parameter, the result macros / test includes / runner (`TC_RESULT <tc_id> PASS|FAIL`),
 filelists, the compile check (tool role `sim`) and the test plan file. The LLM writes `tb_top.sv` and, in groups, the test case files (only its own
-files); the test cases themselves are planned by the `testplan` step. Changes propagate as updates: a test case is rewritten only
-when what it was built from changed, or a scoped change request `[tb:<TC-id>]` names it. A change request for tb_top only (`[tb:top]`: a monitor
-the simulation triage found wrong) is a small session on tb_top.sv; the test cases stay unless they use a task, signal or macro of tb_top whose
-declaration changed (`gen.interface_changes`).
+files); the test cases themselves are planned by the `testplan` step. Changes propagate as updates (`inputs`: what each file is built from,
+recorded in the step's meta, normalised text):
+- tb_top.sv is built from the DUT top, the parameters, the answers that concern it and the spec sections it is built from (`tb.top_sections`:
+  ports, interfaces, clocks / resets, parameters, registers …). A spec changed elsewhere keeps it; a change of those inputs, or a change request
+  for tb_top only (`[tb:top]`: a monitor the simulation triage found wrong), is a small session on tb_top.sv (`tb_top_change`) with what changed.
+  It is written in full only the first time, on `--regenerate`, a change request for the whole step, a broken framework contract or a new DUT top.
+- A test case is written again only when its plan entry, the text of its requirements, a parameter or an answer that concerns it changed
+  (a question concerns the test cases it names — `tc_ids` of the stage that asked it — or its stage's; tb_top's tb_top; a compile question all),
+  when a scoped change request `[tb:<TC-id>]` names it, when it uses a task, signal or macro of tb_top whose declaration changed or went
+  (`gen.interface_changes`, after any write of tb_top), or when it fails the code checks. The log says why for each, and how many are kept.
 """
 
 from __future__ import annotations
@@ -21,10 +27,11 @@ from pathlib import Path
 
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.core.project import read_json, sha256_json, write_json
+from q3tui.core.project import read_json, sha256_file, write_json
 from q3tui.steps.common import Question, assign_question_ids, drop_settled, load_answers, render_questions, settled_block, split_feedback
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.dv.plain import gen as tb_gen
+from q3tui.flows.dv.plain import inputs as tb_in
 from q3tui.flows.dv.plain import plan as tb_plan
 from q3tui.flows.dv.plain import task as tb_prompts
 from q3tui.flows.spec.lib.base import VlsitStep
@@ -47,8 +54,12 @@ class _Run:
     by_unit: dict[str, list[str]]
     meta: dict
     asked: dict[str, list[Question]] = field(default_factory=dict)  # unit -> questions its stage raised this run
+    asked_tcs: dict[str, list[str]] = field(default_factory=dict)  # unit (a test case group) -> the test cases it was given
+    known: set[str] = field(default_factory=set)  # the test plan's TC ids
+    scopes: dict[str, list[str]] = field(default_factory=dict)  # question id -> what an answer to it concerns (inputs.concerns)
+    answer_sets: list[dict[str, str]] = field(default_factory=list)  # the answers as they were at each earlier time (inputs.answer_history)
     wrote: set[str] = field(default_factory=set)
-    top_changed: set[str] | None = None  # (tb_top changed for its own change requests only: the names of its interface that changed; None: anything may have)
+    top_changed: set[str] | None = None  # (tb_top was written: the names of its interface that changed; None: anything may have)
     llm_calls: int = 0
 
     def tb_path(self, name: str) -> Path:
@@ -165,6 +176,10 @@ class PlainTb(VlsitStep):
             raise StepFailed("schemas/test_plan.json is needed (step testplan)")
         cases: list[dict] = list(plan_file.get("test_cases") or [])
         selected = [c for c in cases if tb_plan.applies(c, params)]
+        run.known = {c["tc_id"] for c in cases}
+        run.scopes = self._scopes(run, q_json, cases)
+        closed = engine.state.closed_questions.get(self.name, {})
+        run.answer_sets = tb_in.answer_history(run.answers, {q: (closed.get(q) or {}).get("at") or "" for q in run.answers})
         for c in cases:
             if c not in selected:
                 ctx.emit("log", message=f"{c['tc_id']} {c['name']}: left out — {c['conditional_param']} is {params.get(c['conditional_param'])}")
@@ -200,33 +215,55 @@ class PlainTb(VlsitStep):
 
     # -- tb_top --------------------------------------------------------------------------------------------
 
-    async def _write_top(self, run: _Run, selected: list[dict]) -> None:
-        import anyio
+    def _top_now(self, run: _Run) -> dict:
+        p = run.ctx.project
+        docs = [(p.rel(d), d.read_text() if d.suffix in (".md", ".txt") else sha256_file(d)) for d in p.spec_documents()]  # (a PDF: as a whole)
+        secs = tb_in.top_sections(docs, run.ctx.cfg.tb.top_sections or tb_in.TOP_SECTIONS)
+        return tb_in.top_inputs(run.top, run.params, run.answers, run.scopes, secs)
 
+    def _top_built(self, run: _Run, now: dict, before: str) -> dict | None:
+        """What tb_top.sv was built from: the record, or the hash an older Q3TUI recorded when it still matches (with the answers of that time)."""
+        rec = run.meta.get("top_inputs")
+        if rec is not None:
+            return rec
+        old = run.meta.get("top_hash")
+        if not old or not before:
+            return None
+        spec = [p.read_text() if p.suffix in (".md", ".txt") else p.name for p in run.ctx.project.spec_documents()]
+        for answers in run.answer_sets:
+            if tb_in.legacy_top_hash(run.top, run.params, answers, spec) == old:
+                return {**now, "answers": tb_in.scoped_answers(answers, run.scopes, tb_in.TOP)}
+        return None
+
+    async def _write_top(self, run: _Run, selected: list[dict]) -> None:
         ctx, project = run.ctx, run.ctx.project
         path = run.tb_path("tb_top.sv")
-        h = sha256_json({"top": run.top, "params": run.params, "answers": run.answers,
-                         "spec": [p.read_text() if p.suffix in (".md", ".txt") else p.name for p in project.spec_documents()]})
-        saved = run.meta.get("top_hash")
-        todo = bool(ctx.regenerate or run.general or "top" in run.by_unit or not path.is_file() or saved != h)
-        problems = ""
-        if not todo:
-            problems = "\n".join(f"- {p}" for p in tb_gen.top_problems(path.read_text()))
-            if not problems:
-                return
+        now = self._top_now(run)
         before = path.read_text() if path.is_file() else ""
-        # only change requests for tb_top (a monitor the simulation triage found wrong): a small session on that file, and the test cases stay unless
-        # they use a task / signal / macro whose declaration changed (anything else rewrites tb_top from its inputs, and every test case after it)
-        small = bool(before and "top" in run.by_unit and not problems and not (ctx.regenerate or run.general or saved != h))
-        if small:
-            ctx.emit("log", message="changing tb_top.sv for its change request(s) …")
-            res = await ctx.llm(self._write_stage(run, "tb_top_change", tb_prompts.top_change_prompt(
-                path=project.rel(path), requests=run.by_unit["top"], text=before), [path]))
-        else:
-            ctx.emit("log", message="writing tb_top.sv …")
+        built = self._top_built(run, now, before)
+        changes = tb_in.top_changes(built, now) if built is not None else []
+        requests = run.by_unit.get("top", [])
+        problems = "\n".join(f"- {p}" for p in tb_gen.top_problems(before)) if before else ""
+        # written in full only when nothing smaller fits; else a small session on tb_top.sv with what changed and its change requests (a monitor
+        # the simulation triage found wrong): the test cases stay unless they use a task / signal / macro whose declaration changed
+        full = ("regenerate" if ctx.regenerate else "a change request for the whole step" if run.general else "no tb_top.sv yet" if not before
+                else "it does not meet the framework contract" if problems else "what it was built from is not on record" if built is None
+                else "the DUT top module changed" if built.get("top") != now["top"] else "")
+        if not full and not changes and not requests:
+            run.meta["top_inputs"] = now
+            run.meta.pop("top_hash", None)
+            ctx.emit("log", message="tb_top.sv kept: the spec sections, parameters and answers it is built from did not change")
+            return
+        if full:
+            ctx.emit("log", message=f"writing tb_top.sv ({full}) …")
             res = await ctx.llm(self._write_stage(run, "tb_top", tb_prompts.top_prompt(
                 path=project.rel(path), top=run.top, params=run.params, spec_files=run.spec_files, answers=run.answers, settled=run.settled,
-                feedback=[*run.general, *run.by_unit.get("top", [])], problems=problems, existing=path.is_file(), cases=selected), [path]))
+                feedback=[*run.general, *requests], problems=problems, existing=bool(before), cases=selected), [path]))
+        else:
+            ctx.emit("log", message="updating tb_top.sv: " + "; ".join([*changes, *(f"change request: {r}" for r in requests)]))
+            res = await ctx.llm(self._write_stage(run, "tb_top_change", tb_prompts.top_change_prompt(
+                path=project.rel(path), requests=requests, changes=changes, spec_files=run.spec_files,
+                answers={q: run.answers[q] for q in run.answers if tb_in.concerned(run.scopes.get(q), tb_in.TOP)}, text=before), [path]))
         run.llm_calls += 1
         run.asked["top"] = res.output.questions if res.output else []
         for attempt in range(ctx.cfg.tb.max_fix_attempts):
@@ -240,28 +277,66 @@ class PlainTb(VlsitStep):
             run.llm_calls += 1
         if not path.is_file() or tb_gen.top_problems(path.read_text()):
             raise StepFailed("tb_top.sv does not meet the framework contract: " + "; ".join(tb_gen.top_problems(path.read_text() if path.is_file() else "")))
-        run.meta["top_hash"] = h
+        run.meta["top_inputs"] = now
+        run.meta.pop("top_hash", None)
+        after = path.read_text()
+        if after == before:
+            ctx.emit("log", message="tb_top.sv: nothing in it depends on what changed: unchanged, the test cases stay")
+            return
         run.wrote.add("top")
-        if small:
-            run.top_changed = tb_gen.interface_changes(before, path.read_text())
-            ctx.emit("log", message="tb_top.sv changed: " + ("the test cases are checked against it" if run.top_changed is None else
+        run.top_changed = tb_gen.interface_changes(before, after) if before else None
+        if before:
+            ctx.emit("log", message="tb_top.sv changed: " + ("its interface could not be compared: every test case is checked against it"
+                                                             if run.top_changed is None else
                                                              f"{', '.join(sorted(run.top_changed))} changed, the test cases using them are rewritten"
                                                              if run.top_changed else "no task, signal or macro the test cases use changed: they stay"))
 
-    def _top_touches(self, run: _Run, c: dict) -> bool:
-        """tb_top was written in this run: is this test case affected? After a full rewrite every one is; after a change request for tb_top only,
-        the ones that use a task, signal or macro whose declaration changed or went."""
+    def _top_touches(self, run: _Run, c: dict) -> str:
+        """tb_top was written in this run: why this test case is affected ("": it is not) — it uses a task, signal or macro whose declaration
+        changed or went, or the interface could not be compared."""
         if "top" not in run.wrote:
-            return False
+            return ""
         if run.top_changed is None:
-            return True
+            return "tb_top.sv was written and its interface could not be compared"
         p = run.tc_path(c)
-        return not p.is_file() or bool(run.top_changed & tb_gen.identifiers(p.read_text()))
+        used = sorted(run.top_changed & tb_gen.identifiers(p.read_text())) if p.is_file() else []
+        return f"uses {', '.join(f'`{u}`' for u in used)}, whose declaration in tb_top.sv changed or went" if used else ""
 
     # -- test case files --------------------------------------------------------------------------------------
 
-    def _tc_hash(self, run: _Run, c: dict) -> str:
-        return sha256_json({"tc": c, "reqs": {r: run.reqs.get(r, "") for r in c["req_ids"]}, "params": run.params, "answers": run.answers})
+    def _tc_now(self, run: _Run, c: dict) -> dict:
+        return tb_in.tc_inputs(c, run.reqs, run.params, run.answers, run.scopes)
+
+    def _tc_built(self, run: _Run, c: dict, now: dict) -> dict | None:
+        """What the test case was built from: the record, or the hash an older Q3TUI recorded when it still matches (with the answers of that time)."""
+        rec = (run.meta.get("tc_inputs") or {}).get(c["tc_id"])
+        if rec is not None:
+            return rec
+        old = (run.meta.get("tcs") or {}).get(c["tc_id"])
+        for answers in run.answer_sets if old else []:
+            if tb_in.legacy_tc_hash(c, run.reqs, run.params, answers) == old:
+                return {**now, "answers": tb_in.scoped_answers(answers, run.scopes, c["tc_id"])}
+        return None
+
+    def _tc_reasons(self, run: _Run, c: dict, now: dict) -> list[str]:
+        """Why this test case is written in this run ([]: it is kept)."""
+        why = []
+        if run.ctx.regenerate:
+            why.append("regenerate")
+        if run.general:
+            why.append("a change request for the whole step")
+        if c["tc_id"] in run.by_unit or tb_plan.file_name(c) in run.by_unit:
+            why.append("its change request")
+        built = self._tc_built(run, c, now)
+        if not run.tc_path(c).is_file():
+            why.append("new" if built is None else "its file is missing")
+        elif built is None:
+            why.append("changed since an older Q3TUI wrote it (its record does not say what)" if (run.meta.get("tcs") or {}).get(c["tc_id"])
+                       else "no record of what it was built from")
+        else:
+            why += tb_in.tc_changes(built, now)
+        touch = self._top_touches(run, c)
+        return [*why, touch] if touch else why
 
     def _tc_problems(self, run: _Run, c: dict) -> list[str]:
         p = run.tc_path(c)
@@ -281,17 +356,29 @@ class PlainTb(VlsitStep):
         import anyio
 
         ctx, project = run.ctx, run.ctx.project
-        hashes = run.meta.setdefault("tcs", {})
-        todo = []
+        records = run.meta.setdefault("tc_inputs", {})
+        legacy = run.meta.get("tcs") or {}  # (an older Q3TUI's hashes: taken over as each test case gets its record)
+        todo: list[tuple[dict, dict]] = []
         for c in selected:
-            h = self._tc_hash(run, c)
-            scoped = c["tc_id"] in run.by_unit or tb_plan.file_name(c) in run.by_unit
-            if ctx.regenerate or run.general or scoped or not run.tc_path(c).is_file() or hashes.get(c["tc_id"]) != h or self._top_touches(run, c):
-                todo.append((c, h))
-        # (a test case file that changed outside this step or fails the code checks is repaired too)
-        for c in selected:
-            if c not in [t[0] for t in todo] and self._tc_problems(run, c):
-                todo.append((c, self._tc_hash(run, c)))
+            now = self._tc_now(run, c)
+            why = self._tc_reasons(run, c, now)
+            if not why:
+                # (a test case file that changed outside this step or fails the code checks is repaired too)
+                why = [f"code check: {p}" for p in self._tc_problems(run, c)[:1]]
+            if why:
+                todo.append((c, now))
+                if not (ctx.regenerate or run.general):
+                    ctx.emit("log", message=f"{c['tc_id']}: {'; '.join(why)}")
+            else:
+                records[c["tc_id"]] = now
+                legacy.pop(c["tc_id"], None)
+        for tc in [t for t in records if t not in run.known]:  # (no longer in the test plan)
+            records.pop(tc)
+        if not legacy:
+            run.meta.pop("tcs", None)
+        ctx.emit("log", message=f"test cases: {len(todo)} to write"
+                                + (f" ({'regenerate' if ctx.regenerate else 'a change request for the whole step'})" if todo and (ctx.regenerate or run.general) else "")
+                                + f", {len(selected) - len(todo)} kept")
         if not todo:
             return
         size = max(1, ctx.cfg.tb.tests_per_agent)
@@ -299,7 +386,7 @@ class PlainTb(VlsitStep):
         limiter = anyio.CapacityLimiter(max(1, ctx.cfg.tb.parallel))
         top_path = project.rel(run.tb_path("tb_top.sv"))
 
-        async def one(k: int, group: list[tuple[dict, str]]) -> None:
+        async def one(k: int, group: list[tuple[dict, dict]]) -> None:
             async with limiter:
                 cs = [c for c, _ in group]
                 paths = {c["tc_id"]: project.rel(run.tc_path(c)) for c in cs}
@@ -311,6 +398,7 @@ class PlainTb(VlsitStep):
                     existing={c["tc_id"] for c in cs if run.tc_path(c).is_file()}), [run.tc_path(c) for c in cs]))
                 run.llm_calls += 1
                 run.asked[f"g{k + 1}"] = res.output.questions if res.output else []
+                run.asked_tcs[f"g{k + 1}"] = [c["tc_id"] for c in cs]
                 for attempt in range(ctx.cfg.tb.max_fix_attempts):
                     bad = {c["tc_id"]: self._tc_problems(run, c) for c in cs}
                     bad = {k2: v for k2, v in bad.items() if v}
@@ -323,14 +411,17 @@ class PlainTb(VlsitStep):
                         label=", ".join(bad), problems="\n".join(f"- {p}" for v in bad.values() for p in v), files=files),
                         [run.tc_path(c) for c in cs if c["tc_id"] in bad]))
                     run.llm_calls += 1
-                for c, h in group:
+                for c, now in group:
                     if not self._tc_problems(run, c):
-                        hashes[c["tc_id"]] = h
+                        records[c["tc_id"]] = now
+                        legacy.pop(c["tc_id"], None)
                     run.wrote.add(c["tc_id"])
 
         async with anyio.create_task_group() as tg:
             for k, g in enumerate(groups):
                 tg.start_soon(one, k, g)
+        if not legacy:
+            run.meta.pop("tcs", None)
         left = {c["tc_id"]: self._tc_problems(run, c) for c in selected}
         left = {k: v for k, v in left.items() if v}
         if left:
@@ -452,6 +543,24 @@ class PlainTb(VlsitStep):
                                 kind="design_choice"))
         return out
 
+    def _scopes(self, run: _Run, q_json: Path, cases: list[dict]) -> dict[str, list[str]]:
+        """What an answer to each question concerns (`inputs.concerns`): the record; a question asked before Q3TUI recorded it: from its
+        unit and the TC / REQ ids its text names (`inputs.legacy_concerns`)."""
+        scopes = dict(run.meta.get("q_scope") or {})
+        req_tcs: dict[str, list[str]] = {}
+        for c in cases:
+            for r in c.get("req_ids") or []:
+                req_tcs.setdefault(r, []).append(c["tc_id"])
+        for e in read_json(q_json, default=[]) or []:
+            if e.get("id") and e["id"] not in scopes:
+                scopes[e["id"]] = e.get("concerns") or tb_in.legacy_concerns(e.get("unit"), e.get("question", ""), run.known, req_tcs)
+        closed = run.ctx.engine.state.closed_questions.get(self.name, {})
+        for q in run.answers:
+            if q not in scopes:
+                scopes[q] = tb_in.legacy_concerns(None, (closed.get(q) or {}).get("question", ""), run.known, req_tcs)
+        run.meta["q_scope"] = scopes
+        return scopes
+
     def _write_questions(self, run: _Run, q_json: Path, answers_path: Path, q_md: Path, code_questions: list[Question]) -> None:
         ctx, engine = run.ctx, run.ctx.engine
         prev_raw = read_json(q_json, default=[]) or []
@@ -470,10 +579,15 @@ class PlainTb(VlsitStep):
         ided = assign_question_ids([q for _, q, _ in new], [Question.model_validate(q) for q in prev_raw], "Q-TB")
         kept_ids = {q["id"] for q in kept} | {q["id"] for q in old_code}
         entries = kept + [q for q in old_code if q["id"] not in {n.id for n in ided}] + [
-            {**q.model_dump(), "unit": unit if unit != "code" else "", **extra} for (unit, _, extra), q in zip(new, ided) if q.id not in kept_ids]
+            {**q.model_dump(), "unit": unit if unit != "code" else "",
+             "concerns": tb_in.concerns(unit, getattr(q, "tc_ids", None), run.asked_tcs.get(unit, []), run.known), **extra}
+            for (unit, _, extra), q in zip(new, ided) if q.id not in kept_ids]
         q_json.parent.mkdir(parents=True, exist_ok=True)
         write_json(q_json, entries)
         answers = load_answers(answers_path)
+        # what an answer concerns outlives the question in this file (a unit that runs again drops its old questions): kept while answered
+        scopes = {**run.scopes, **{e["id"]: e["concerns"] for e in entries if e.get("concerns")}}
+        run.meta["q_scope"] = {q: v for q, v in scopes.items() if q in answers or q in {e["id"] for e in entries}}
         qs = [Question.model_validate(q) for q in entries]
         if qs:
             q_md.write_text(render_questions(qs, answers, f"Open questions — {self.title}", engine.state.accepted_defaults.get(self.name, {})))

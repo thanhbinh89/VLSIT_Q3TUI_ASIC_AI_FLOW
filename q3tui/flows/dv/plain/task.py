@@ -55,7 +55,8 @@ def top_prompt(*, path: str, top: str | None, params: dict[str, str], spec_files
     if feedback:
         parts.append("\nYêu cầu thay đổi:\n" + "\n".join(f"- {f}" for f in feedback))
     if existing:
-        parts.append(f"\n`{path}` đã tồn tại: đọc rồi chỉ sửa phần cần sửa.")
+        parts.append(f"\n`{path}` đã tồn tại: đọc rồi chỉ sửa phần cần sửa. Các test case dùng task, function, macro và tín hiệu của nó: giữ nguyên tên và "
+                     "khai báo của chúng nếu không cần đổi — test case dùng cái nào đổi khai báo sẽ được viết lại.")
     if problems:
         parts.append("\nVấn đề Q3TUI còn thấy (sửa hết):\n" + problems)
     return "\n".join(parts)
@@ -89,10 +90,20 @@ def fix_prompt(*, label: str, problems: str, files: dict[str, str]) -> str:
             f"Nội dung hiện tại:\n{body}\n\nSửa bằng Edit/Write rồi trả về tóm tắt.")
 
 
-def top_change_prompt(*, path: str, requests: list[str], text: str) -> str:
-    """A small session for change requests on tb_top only (`[tb:top] …`): the requests and the current file. The test cases are rewritten only when
-    a task, macro or signal they use changes its declaration, so the session keeps those unless a request needs them changed."""
-    return (f"# Task: sửa `{path}` theo yêu cầu thay đổi (chỉ file này)\n\nYêu cầu thay đổi:\n" + "\n".join(f"- {r}" for r in requests)
-            + "\n\nCác test case (tests/*.sv, được include vào bên trong tb_top) dùng task, function, macro và tín hiệu của tb_top: giữ nguyên tên và "
-              "khai báo (tham số) của chúng, trừ khi yêu cầu bắt buộc phải đổi — đổi thì các test case dùng chúng sẽ được viết lại. Chỉ sửa phần cần sửa.\n\n"
-            + f"Nội dung hiện tại:\n```systemverilog\n{text}\n```\n\nSửa bằng Edit rồi trả về tóm tắt.")
+def top_change_prompt(*, path: str, requests: list[str], text: str, changes: list[str] = (), spec_files: list[str] = (),
+                      answers: dict[str, str] | None = None) -> str:
+    """A small session on tb_top only: its change requests (`[tb:top] …`) and what changed in the inputs it is built from (spec sections, parameters,
+    answers that concern it), with the current file. The test cases are rewritten only when a task, macro or signal they use changes its
+    declaration, so the session keeps those unless a request needs them changed."""
+    parts = [f"# Task: sửa `{path}` (chỉ file này)"]
+    if changes:
+        parts.append(f"\nĐầu vào của tb_top đã thay đổi kể từ lần viết trước (mục spec: đọc trong {', '.join(spec_files) or 'spec/'}). Chỉ sửa phần của "
+                     "tb_top phụ thuộc vào chúng; không có gì phụ thuộc thì không sửa gì:\n" + "\n".join(f"- {c}" for c in changes))
+    if answers:
+        parts.append("\nCâu trả lời của người dùng (cho tb_top):\n" + "\n".join(f"- {k}: {v}" for k, v in answers.items()))
+    if requests:
+        parts.append("\nYêu cầu thay đổi:\n" + "\n".join(f"- {r}" for r in requests))
+    parts.append("\nCác test case (tests/*.sv, được include vào bên trong tb_top) dùng task, function, macro và tín hiệu của tb_top: giữ nguyên tên và "
+                 "khai báo (tham số) của chúng, trừ khi thay đổi bắt buộc phải đổi — đổi thì các test case dùng chúng sẽ được viết lại. Chỉ sửa phần cần sửa.")
+    parts.append(f"\nNội dung hiện tại:\n```systemverilog\n{text}\n```\n\nSửa bằng Edit rồi trả về tóm tắt.")
+    return "\n".join(parts)
