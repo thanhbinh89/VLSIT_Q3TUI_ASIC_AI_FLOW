@@ -31,9 +31,15 @@ class TbPlan(BaseModel):
         "Questions found while planning (usually none): spec_gap / req_gap (the requirement is wrong or unclear), design_choice"))
 
 
+class TbQuestion(Question):
+    tc_ids: list[str] = Field(default_factory=list, description=(
+        'The test cases (TC ids) whose files must be written again once this is answered: those it applies to, of yours or others; empty: all of '
+        'the test cases you were given (from tb_top\'s task: tb_top only); ["all"]: every test case of the testbench'))
+
+
 class TbUnitResult(BaseModel):
     summary: str = Field("", description="What was written, briefly")
-    questions: list[Question] = Field(default_factory=list, description="Questions found while writing (usually none)")
+    questions: list[TbQuestion] = Field(default_factory=list, description="Questions found while writing (usually none)")
 
 
 def tc_number(tc_id: str) -> int:

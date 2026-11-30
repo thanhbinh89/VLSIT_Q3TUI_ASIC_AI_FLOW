@@ -235,6 +235,9 @@ class TBConfig(_Strict):
     tests_per_agent: int = Field(6, ge=1, le=100)  # test cases per agent (agents run in parallel)
     parallel: int = Field(4, ge=1, le=32)  # test-case agents at once
     sim_parallel: int | None = Field(None, ge=1, le=256)  # simulations at once (`simulate`); None = 80 % of the CPU cores (`sim_jobs`)
+    # spec sections tb_top is built from: regular expressions (case-insensitive) on a section's heading or a parent's; None = the built-in list
+    # (`flows/dv/plain/inputs.TOP_SECTIONS`: ports, interfaces, clocks / resets, parameters, registers, data formats, the testbench strategy …)
+    top_sections: list[str] | None = None
 
     def sim_jobs(self) -> int:
         import os
