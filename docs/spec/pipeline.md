@@ -65,10 +65,19 @@ answers of the stages that did finish (no LLM call, no cost; logged as "reusing 
 from the interrupted run") and pays only for the rest. The checkpoints are removed when
 the step finishes, when it fails its own checks (`StepFailed`: replaying the same answers
 would fail the same way) and on `--regenerate`. Stages with side effects (file writes,
-acting tools, resumed sessions) are not checkpointed. A stage that may read files
+acting tools, resumed sessions) are not checkpointed — except a follow-up in a session that says what its answer depends on
+(`Stage.checkpoint_as`): the spec writer's layout retry is keyed on the writer's request and its first answer, so a stop in a later stage
+(`spec_review`) does not pay the retry again, whether the next run can continue the session or not. A stage that may read files
 (`Read` / `Grep` / `Glob`) is keyed on those files too (path, size, mtime of everything it
 may read): the same prompt over changed files is asked again, never answered from the
 checkpoint. A step left `running` by a killed process is re-run.
+
+A stage replayed from its checkpoint has no session: a step that follows it up in its session (the spec writer's layout retry) asks
+again with the whole request instead — never the follow-up's text alone, which a fresh session cannot answer (FR-07 R2; `spec` below).
+
+**An answer split by the output token limit** (the model goes on in a new response; the SDK's result holds only the last part) is the
+stage's text joined from every part of that answer — the text since the last tool result, in order, without separators
+(`runtime._query_once`; FR-07 R1). Every stage that reads its answer as text uses it: the plain-text stages and the JSON-block fallback.
 
 ## Who sees what
 
@@ -96,7 +105,7 @@ Runs only when there is no spec document.
 | | |
 |---|---|
 | Input | `spec/intent.md` (free text, or the skeleton from `q3tui init`) or `q3tui run --intent "..."`; the **spec template** |
-| Stages | L draft (sectioned per template; replied as plain Markdown with section markers and a `- Q:` questions block — not JSON, where one bad escape costs a full rewrite; D parses it, one re-ask if the layout is off; file tools only when `spec/` has reference documents) → L self-review (returns only the sections it changes; `spec.self_review`, `--no-spec-review`, `/specreview off`) → D check against the template → L repair (once) → D normalise + render. Every table and diagram carries a caption line below it (`*Table <section>-<n>: …*` / `*Figure <section>-<n>: …*`; asked of the writer, the reviewer and the updater, and a miss is flagged as a warning, not repaired). Diagrams follow conventions that code checks (`steps/spec/diagrams.py`, see "Spec diagrams" below): the problems found in the draft go to the self-review with the sections they are in, and what is left (or found in an update's sections) is a warning, never a failed step. A regenerated draft and its review get the user's earlier answers (with their questions) as settled decisions; answered question ids are never reused. `spec_update` patches go through the same normalisation; a required section a patch or hand edit left out is written as a `TBD` placeholder with a warning, and TBD fields become questions |
+| Stages | L draft (sectioned per template; replied as plain Markdown with section markers and a `- Q:` questions block — not JSON, where one bad escape costs a full rewrite; D parses it, one re-ask if the layout is off — in the writer's session, or, when its first answer was replayed from an interrupted run, the whole request with the reason appended; file tools only when `spec/` has reference documents) → L self-review (returns only the sections it changes; `spec.self_review`, `--no-spec-review`, `/specreview off`) → D check against the template → L repair (once) → D normalise + render. Every table and diagram carries a caption line below it (`*Table <section>-<n>: …*` / `*Figure <section>-<n>: …*`; asked of the writer, the reviewer and the updater, and a miss is flagged as a warning, not repaired). Diagrams follow conventions that code checks (`steps/spec/diagrams.py`, see "Spec diagrams" below): the problems found in the draft go to the self-review with the sections they are in, and what is left (or found in an update's sections) is a warning, never a failed step. A regenerated draft and its review get the user's earlier answers (with their questions) as settled decisions; answered question ids are never reused. `spec_update` patches go through the same normalisation; a required section a patch or hand edit left out is written as a `TBD` placeholder with a warning, and TBD fields become questions |
 | Output | `spec/spec.md` (the specification), `schemas/questions/spec.json` / `spec.md` (answers in `spec.answers.json`) |
 | Gate | **spec review**: the user edits `spec.md` or answers the questions, then approves |
 
