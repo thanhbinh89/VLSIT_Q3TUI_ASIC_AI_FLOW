@@ -154,7 +154,7 @@ def test_r2_a_replayed_first_answer_is_asked_again_with_the_whole_request(monkey
     retry = again.calls[0]
     assert retry.resume is None
     assert INTENT in retry.prompt and "<spec_template>" in retry.prompt  # the intent and the template are in it
-    assert "An earlier answer to this request could not be used (no document title line" in retry.prompt
+    assert "was a call of Glob written as text" in retry.prompt and "no tools" in retry.prompt
     assert (tmp_path / "spec" / "spec.md").is_file()
 
 
@@ -201,3 +201,10 @@ def test_a_retry_in_the_session_is_still_the_short_instruction(monkeypatch, tmp_
     monkeypatch.setattr(runtime, "run_stage", s)
     assert anyio.run(lambda: Engine(project).run(only="spec")) == "gate"
     assert s.calls[1].resume == "sess-1" and "could not be used" in s.calls[1].prompt and INTENT not in s.calls[1].prompt
+
+
+@pytest.mark.parametrize("text,tool", [(GLOB_CALL, "Glob"), ("Let me check.\n<tool_use><invoke name=\"Bash\">", "Bash"),
+                                       ("<invoke name=\"Read\">", "Read"), ("<function_calls>\n</function_calls>", "a tool"),
+                                       ("# Spec\n\nTop module: `t`", None)])
+def test_a_tool_call_written_as_text_is_recognised(text, tool):
+    assert runtime.written_tool_call(text) == tool
