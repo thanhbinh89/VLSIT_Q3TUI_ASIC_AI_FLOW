@@ -105,7 +105,7 @@ Runs only when there is no spec document.
 | | |
 |---|---|
 | Input | `spec/intent.md` (free text, or the skeleton from `q3tui init`) or `q3tui run --intent "..."`; the **spec template** |
-| Stages | L draft (sectioned per template; replied as plain Markdown with section markers and a `- Q:` questions block — not JSON, where one bad escape costs a full rewrite; D parses it, one re-ask if the layout is off — in the writer's session, or, when its first answer was replayed from an interrupted run, the whole request with the reason appended; file tools only when `spec/` has reference documents) → L self-review (returns only the sections it changes; `spec.self_review`, `--no-spec-review`, `/specreview off`) → D check against the template → L repair (once) → D normalise + render. Every table and diagram carries a caption line below it (`*Table <section>-<n>: …*` / `*Figure <section>-<n>: …*`; asked of the writer, the reviewer and the updater, and a miss is flagged as a warning, not repaired). Diagrams follow conventions that code checks (`steps/spec/diagrams.py`, see "Spec diagrams" below): the problems found in the draft go to the self-review with the sections they are in, and what is left (or found in an update's sections) is a warning, never a failed step. A regenerated draft and its review get the user's earlier answers (with their questions) as settled decisions; answered question ids are never reused. `spec_update` patches go through the same normalisation; a required section a patch or hand edit left out is written as a `TBD` placeholder with a warning, and TBD fields become questions |
+| Stages | L draft (sectioned per template; replied as plain Markdown with section markers and a `- Q:` questions block — not JSON, where one bad escape costs a full rewrite; D parses it, one re-ask if the layout is off — in the writer's session, or, when its first answer was replayed from an interrupted run, the whole request with the reason appended; a reply that is a tool call written as text (`runtime.written_tool_call`) is asked again saying the task has no tools; file tools only when `spec/` has reference documents or an imported document is not text — a stage without them is told so and gets no note on where to search) → L self-review (returns only the sections it changes; `spec.self_review`, `--no-spec-review`, `/specreview off`) → D check against the template → L repair (once) → D normalise + render. Every table and diagram carries a caption line below it (`*Table <section>-<n>: …*` / `*Figure <section>-<n>: …*`; asked of the writer, the reviewer and the updater, and a miss is flagged as a warning, not repaired). Diagrams follow conventions that code checks (`steps/spec/diagrams.py`, see "Spec diagrams" below): the problems found in the draft go to the self-review with the sections they are in, and what is left (or found in an update's sections) is a warning, never a failed step. A regenerated draft and its review get the user's earlier answers (with their questions) as settled decisions; answered question ids are never reused. `spec_update` patches go through the same normalisation; a required section a patch or hand edit left out is written as a `TBD` placeholder with a warning, and TBD fields become questions |
 | Output | `spec/spec.md` (the specification), `schemas/questions/spec.json` / `spec.md` (answers in `spec.answers.json`) |
 | Gate | **spec review**: the user edits `spec.md` or answers the questions, then approves |
 
@@ -201,8 +201,13 @@ hand-off for you to run. While runs of other flows are going on, such a fix wait
 
 **Scoped change requests** (`[step:unit] text`, `steps.common.scoped` / `split_feedback`):
 a step with units (modules, test cases) re-runs only the units named (`[rtl:<module>]`,
-`[rtl:<module>]`); an unscoped change request still goes to every unit of the
-step.
+`[tb:TC-002]`); an unscoped change request still goes to every unit of the
+step. **Several units in one request** (`steps.common.scope_parts`): a tag at the start of the text or at the start of a line (a
+paragraph, a list item `- [rtl:a] …`) starts that unit's part, which runs to the next such tag; a run of tags (`[rtl:a] [rtl:b] text`,
+or a tag alone on its line) gives each the same text; text before the first tag (a heading) goes to every unit named. A tag inside a
+line, another step's tag and a bit range (`[7:0]`) are text. `Engine.request_change` queues one request per unit, each checked by the
+step on its own (a part it refuses — a child project's module — is refused alone), and says which units it queued
+(`queued change for rtl (units a, b)`); `split_feedback` splits a multi-tag request queued before this the same way (FR-08 R1).
 
 ## Questions and approval
 
@@ -308,6 +313,21 @@ process (the TUI's background runs, one per flow; `q3tui --flow X run` the same)
   (a design step that waits goes first). Each run's lock says its phase (`running`, `step`, `fix_wait`, `fixing`); the turn is taken
   under a file lock (`.q3tui/design.lock`, `Engine._take_design`). A run that changed the design keeps it until its next reading step,
   so its own check sees the fix first. After waiting, a step that another run brought up to date meanwhile is not run again.
+- **A change while a run of the same flow goes on** (in another process: that run owns the state and this process saves nothing) is
+  handed to that run (FR-08 R2): `q3tui change` and `q3tui answer` (the TUI's and the assistant's too: `Engine.request_change`,
+  `Engine.answer`) write it to `.q3tui/queue.<flow>.json` under the state's file lock and say so (`… a run of rtl is going on in process
+  <pid>: it takes the change before its next step`); the run takes the queue when it starts, before each step and when it ends
+  (`Engine.apply_queued`), as if it were given there; a queue left by a run that ended is taken by the next run. `q3tui status` lists
+  what waits. The commands whose change would not be saved — `approve`, `reset`, `answer all`, `import`, `run --intent/--spec/--import`,
+  `cost --reset` — are refused (exit 2) while that run goes on.
+- **A cancelled run leaves no tool behind** (FR-08 R3). A tool runs in a process group of its own (the terminal's Ctrl-C never reaches
+  it), and a cancelled step stops waiting for the thread that runs it. So every tool a step starts is recorded with that run of the step
+  (`eda.base.TOOL_OWNER`, `live_tools`); when the step is cancelled (Ctrl-C, `kill <pid>` — SIGTERM is taken as Ctrl-C by `run`, `loop`
+  and `auto` —, the TUI's stop) or fails, its tools get SIGTERM, SIGKILL after `eda.base.STOP_GRACE_S` (5 s), with everything they
+  started, and only then is the step recorded cancelled / failed. The CLI stops any tool still running before the process exits.
+- **A cancelled run's process that is still ending** keeps its lock with the phase `cancelled` until it exits (the CLI; the TUI goes on
+  and drops it at once): it owns nothing any more (`Engine.owner_run` leaves it out: a change is saved, not queued), but a new run of
+  the flow waits for it, at most `Engine.CANCEL_WAIT_S` (120 s), then refuses saying which process to stop (FR-08 R4).
 
 ## Full unattended runs
 
@@ -353,7 +373,7 @@ q3tui run [--intent TEXT | --intent-file F] [--spec F ...] [--import DIR ...]
 q3tui import PATH [--kind all|spec|rtl]   # your own project folder / files (spec-flow.md "Importing")
 q3tui status                     # step states, staleness, open gates
 q3tui approve STEP|all [--force] # open questions → default accepted; blocking ones must be answered
-q3tui change STEP -m "..."       # request a change; the step re-runs with it
+q3tui change STEP -m "..."       # request a change; the step re-runs with it ("[rtl:a] …" paragraphs: one per unit)
 q3tui reset STEP|all [--only] [-y]   # delete generated outputs (+ downstream) to start over; backed up first
 q3tui questions [--all]          # open questions from all steps
 q3tui answer [ID TEXT | all]     # answer one, all interactively, or `all`: every default
