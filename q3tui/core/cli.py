@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import time
@@ -68,6 +69,41 @@ class Ctx:
 
     def engine(self, bus: EventBus | None = None) -> Engine:
         return Engine(self.project, bus)
+
+
+def _owner(engine: Engine, what: str) -> Engine:
+    """Refuse a command whose changes a run of this flow in another process would not see (it owns pipeline.json; nothing is saved here
+    while it runs): FR-08 R2. `change` and `answer` are handed to that run instead."""
+    other = engine.owner_run()
+    if other:
+        raise EngineError(f"a run of {engine.flow.name} is going on in process {other['pid']}: {what} would not be saved while it runs — "
+                          f"do it after that run ends (`q3tui change` and `q3tui answer` are handed to the run)")
+    return engine
+
+
+@contextlib.contextmanager
+def _flow_run():
+    """Around the commands that run flows: `kill <pid>` (SIGTERM) cancels the run like Ctrl-C — its step stops its tools and is recorded
+    cancelled (FR-08 R3), instead of the process dying with its tools left running —, and a cancelled run keeps its lock until this process
+    has ended (a run started meanwhile waits for it, FR-08 R4)."""
+    import signal
+
+    def handler(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)  # (a second one ends it)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    flag = Engine.exits_on_cancel
+    Engine.exits_on_cancel = True  # (every engine of this process: the run's, and those a loop / a chain makes)
+    try:
+        old = signal.signal(signal.SIGTERM, handler)
+    except ValueError:  # (not the main thread)
+        old = None
+    try:
+        yield
+    finally:
+        Engine.exits_on_cancel = flag
+        if old is not None:
+            signal.signal(signal.SIGTERM, old)
 
 
 pass_ctx = click.make_pass_decorator(Ctx)
@@ -230,6 +266,8 @@ def run(c: Ctx, intent, intent_file, specs, imports, start, stop, only, regenera
     bus = EventBus()
     bus.subscribe(print_event)
     engine = c.engine(bus)
+    if intent or intent_file or specs or imports:
+        _owner(engine, "importing")
     if intent or intent_file:
         engine.import_intent(intent or intent_file.read_text())
     if specs:
@@ -242,7 +280,8 @@ def run(c: Ctx, intent, intent_file, specs, imports, start, stop, only, regenera
 
     interactive = sys.stdin.isatty() and not yes
     while True:
-        outcome = anyio.run(lambda: engine.run(start=start, stop=stop, only=only, yes=yes, regenerate=set(regenerate)))
+        with _flow_run():
+            outcome = anyio.run(lambda: engine.run(start=start, stop=stop, only=only, yes=yes, regenerate=set(regenerate)))
         if outcome != "gate" or not interactive:
             break
         gate = next(v.name for v in engine.status() if v.gate == "open" and v.status in ("done", "user"))
@@ -271,7 +310,8 @@ def loop_cmd(c: Ctx, owner: str | None, max_rounds: int | None, max_cost: float 
     c.project.cfg.pipeline.auto_answer = True  # (unattended: that is what a loop is)
     bus = EventBus()
     bus.subscribe(print_event)
-    result = anyio.run(lambda: loop.fix_loop(c.project, bus, c.project.flow_ref(), owner, max_rounds, max_cost))
+    with _flow_run():
+        result = anyio.run(lambda: loop.fix_loop(c.project, bus, c.project.flow_ref(), owner, max_rounds, max_cost))
     console.print(loop.summary(result), markup=False, highlight=False)
     sys.exit(0 if result.ok else 1)
 
@@ -290,7 +330,8 @@ def auto_cmd(c: Ctx, chain: str | None, max_runs: int | None) -> None:
     bus = EventBus()
     bus.subscribe(print_event)
     names = [x.strip() for x in chain.split(",") if x.strip()] if chain else None
-    result = anyio.run(lambda: chain_mod.run_chain(c.project, bus, names, max_runs))
+    with _flow_run():
+        result = anyio.run(lambda: chain_mod.run_chain(c.project, bus, names, max_runs))
     console.print(chain_mod.summary(result), markup=False, highlight=False)
     sys.exit(0 if result.ok else 1)
 
@@ -346,6 +387,14 @@ def status(c: Ctx) -> None:
     engine = c.engine()
     console.print(f"[bold]{engine.state.top or '(unnamed design)'}[/bold]  [dim]{engine.project.root} · ${engine.state.total_cost_usd:.2f} spent[/dim]\n")
     console.print(_status_table(engine.status()))
+    queued = engine.queued()
+    if queued:  # (handed to a run of this flow in another process, not taken yet: FR-08 R2)
+        other = engine.owner_run()
+        who = f"the run going on in process {other['pid']}" if other else "the next run"
+        console.print(f"\n[yellow]{len(queued)} change(s) / answer(s) queued for {who}:[/yellow]")
+        for op in queued:
+            what = f"change {op.get('step')}: {op.get('text', '')}" if op.get("op") == "change" else f"answer {op.get('id')}: {op.get('text', '')}"
+            console.print("  " + escape(_one_line(what)), highlight=False)
 
 
 @main.command()
@@ -355,7 +404,7 @@ def status(c: Ctx) -> None:
 @pass_ctx
 def reset(c: Ctx, step: str, only: bool, yes: bool) -> None:
     """Clear a step's generated outputs (and downstream steps) to start it from scratch; `all`: every step of the flow."""
-    engine = c.engine()
+    engine = _owner(c.engine(), "a reset")
     if step == "all":
         step, only = engine.pipeline_steps[0].name, False  # (the first step and everything after it)
     plan = engine.reset_plan(step, only)
@@ -393,7 +442,7 @@ def cost(c: Ctx, do_reset: bool) -> None:
     """Show (or reset) the LLM cost recorded for this project."""
     engine = c.engine()
     if do_reset:
-        console.print(engine.reset_cost())
+        console.print(_owner(engine, "a cost reset").reset_cost())
         return
     summary = engine.cost_summary()
     console.print(f"[bold]${summary['total_usd']:.2f}[/bold] total LLM cost for this project")
@@ -468,11 +517,12 @@ def history_restore(c: Ctx, version: str, paths: tuple[str, ...], yes: bool) -> 
 @pass_ctx
 def approve(c: Ctx, step: str, force: bool) -> None:
     """Approve a review gate (or `all` open gates); open questions are closed with their default assumption."""
+    engine = _owner(c.engine(), "an approval")
     if step == "all":
-        for line in c.engine().approve_all(force=force):
+        for line in engine.approve_all(force=force):
             console.print(line)
         return
-    console.print(c.engine().approve(step, force=force))
+    console.print(engine.approve(step, force=force))
 
 
 @main.command("import")
@@ -486,7 +536,7 @@ def import_cmd(c: Ctx, path: Path, kind: str) -> None:
     (ported by the tb / sva steps into the flow's format). Nothing runs: `q3tui run` next."""
     from q3tui.core.ops import Ops
 
-    console.print(escape(Ops(c.engine()).import_files(kind, str(path.resolve()))))
+    console.print(escape(Ops(_owner(c.engine(), "an import")).import_files(kind, str(path.resolve()))))
 
 
 @main.command()
@@ -494,8 +544,12 @@ def import_cmd(c: Ctx, path: Path, kind: str) -> None:
 @click.option("-m", "--message", required=True, help="What should change.")
 @pass_ctx
 def change(c: Ctx, step: str, message: str) -> None:
-    """Request a change to a step's output (re-runs it on the next `run`)."""
-    console.print(c.engine().request_change(step, message))
+    """Request a change to a step's output (re-runs it on the next `run`).
+
+    Start the message with `[<step>:<unit>]` to change one unit of the step only (a module of rtl, a test of tb); several units, each
+    with its own text: start each paragraph (or line) with its tag — the text runs to the next tag; `[rtl:a] [rtl:b] text` gives both the
+    same text. While a run of the flow goes on in another process, that run takes the change before its next step."""
+    console.print(escape(c.engine().request_change(step, message)))
 
 
 @main.command()
@@ -506,7 +560,7 @@ def answer(c: Ctx, question_id: str | None, text: str | None) -> None:
     """Answer an open question (interactive when no arguments); `answer all` takes every open question's default."""
     engine = c.engine()
     if question_id == "all" and not text:
-        console.print(engine.answer_all())
+        console.print(_owner(engine, "`answer all`").answer_all())
     elif question_id and text:
         console.print(engine.answer(question_id, text))
     elif question_id:
@@ -952,6 +1006,13 @@ def run_cli() -> None:
     except (EngineError, FilelistError, FileNotFoundError, ValueError) as exc:
         err_console.print(f"[red]error:[/red] {exc}")
         sys.exit(2)
+    finally:  # (a tool still running — interrupted outside a step: stopped before the interpreter waits for the thread that runs it)
+        from q3tui.eda.base import live_tools, stop_tools
+
+        if live_tools():
+            left = stop_tools()
+            if left:
+                err_console.print(f"[red]tool process group(s) {', '.join(map(str, left))} did not stop[/red]")
 
 
 if __name__ == "__main__":

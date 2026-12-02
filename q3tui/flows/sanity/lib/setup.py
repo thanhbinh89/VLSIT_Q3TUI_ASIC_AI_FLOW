@@ -95,8 +95,9 @@ def top_ports(filelist: Path, root: Path, top: str, des=None) -> list[tuple[str,
 
 
 def blackbox_pins(des, top: str, modules: list[str]) -> list[dict]:
-    """For each black-boxed module: its instances (paths from the top, `u_a/u_b`) and its data pins (not its clocks or resets): once a module is a
-    black box the tool no longer knows which clock its pins belong to (VC Static: SETUP_BBOXPIN_UNCONSTRAINED) — they get an input / output delay."""
+    """For each black-boxed module: its instances (paths from the top, `u_a/u_b`; an instance inside a generate block with its scope, as VC
+    Static names it: `gen_rd_ctx[0].u_ctx/u_sram` — FR-08 R6) and its data pins (not its clocks or resets): once a module is a black box the
+    tool no longer knows which clock its pins belong to (VC Static: SETUP_BBOXPIN_UNCONSTRAINED) — they get an input / output delay."""
     if des is None:
         return []
     out = []
@@ -111,13 +112,14 @@ def blackbox_pins(des, top: str, modules: list[str]) -> list[dict]:
             if node is None or depth > 32:
                 return
             for c in node.children:
-                path = prefix + c["instance"]
+                path = prefix + (c.get("path") or c["instance"])
                 if c["module"] == m:
                     paths.append(path)
                 else:
                     walk(c["module"], path + "/", depth + 1)
 
         walk(top, "")
+        paths = list(dict.fromkeys(paths))  # (once each: a name whose generate scope could not be told comes once, not once per instance)
         special = {c.name for c in info.clocks} | {r.name for r in info.resets}
         data = [p for p in info.ports if p.name not in special]
         out.append({"module": m, "instances": paths, "inputs": [p.name for p in data if p.direction == "input"],

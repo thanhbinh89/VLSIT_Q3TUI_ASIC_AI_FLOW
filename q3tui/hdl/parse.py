@@ -60,7 +60,8 @@ class ModuleInfo:
     elaborated_in: str = ""  # instance path whose parameter values are reported
     ports: list[Port] = field(default_factory=list)
     parameters: list[Param] = field(default_factory=list)
-    children: list[dict] = field(default_factory=list)  # {instance, module}
+    children: list[dict] = field(default_factory=list)  # {instance, module, path}: path = the instance inside the module, with its generate
+    # scope (`gen_mesh[0].u_sram`; the instance name when it is in no generate block)
     clocks: list[ClockCandidate] = field(default_factory=list)
     resets: list[ResetCandidate] = field(default_factory=list)
     always_blocks: dict[str, int] = field(default_factory=dict)
@@ -145,6 +146,13 @@ def _collect_scope(scope, info: ModuleInfo, sm, clocks: dict, resets: dict) -> l
     return instances
 
 
+def _rel_path(child, parent) -> str:
+    """The child instance's name inside its parent module's body, with the generate blocks it is in (`gen_mesh[0].u_sram`): the names
+    VC Static takes for the pins of a black box (`gen_mesh[0].u_sram/i_wr_en`; FR-08 R6). Its own name when that cannot be told."""
+    path, head = getattr(child, "hierarchicalPath", "") or "", (getattr(parent, "hierarchicalPath", "") or "") + "."
+    return path[len(head):] if head != "." and path.startswith(head) and len(path) > len(head) else child.name
+
+
 def parse_design(filelist: Filelist, top: str | None = None) -> ParsedDesign:
     sm = ps.SourceManager()
     pp = parsing.PreprocessorOptions()
@@ -200,7 +208,7 @@ def parse_design(filelist: Filelist, top: str | None = None) -> ParsedDesign:
                     m = _RESET_NAME_RE.search(pname)  # the reset token's own suffix (i_resetn_core), not the end of the name
                     resets[pname] = ResetCandidate(pname, "active_low" if m and m.group(3) else "active_high", "unknown")
             info.clocks, info.resets = list(clocks.values()), list(resets.values())
-            info.children.extend({"instance": c.name, "module": c.definition.name} for c in child_insts)
+            info.children.extend({"instance": c.name, "module": c.definition.name, "path": _rel_path(c, inst)} for c in child_insts)
             modules[name] = info
             for c in info.children:
                 if c.get("unresolved"):

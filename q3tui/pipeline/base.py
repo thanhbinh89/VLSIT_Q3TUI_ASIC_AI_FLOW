@@ -112,9 +112,11 @@ class StepContext:
 
     def _checkpoint(self, stage: Stage) -> Path | None:
         """Where this stage's answer is kept until the step finishes (None: not resumable — it has side effects:
-        file writes, tools that act, a resumed session)."""
-        if (stage.write_dirs is not None or stage.write_files is not None or stage.resume or stage.sdk_tools
-                or {"Edit", "Write", "Bash"} & set(stage.builtin_tools)):
+        file writes, tools that act, a resumed session). A resumed stage that says what its answer depends on (`checkpoint_as`: a follow-up
+        whose answer is a function of the earlier answer and its own text, FR-07 R3) is kept under that key: the next run finds it whether
+        it resumes the session or not."""
+        if (stage.write_dirs is not None or stage.write_files is not None or (stage.resume and stage.checkpoint_as is None)
+                or stage.sdk_tools or {"Edit", "Write", "Bash"} & set(stage.builtin_tools)):
             return None
         llm = self.cfg.llm.for_stage(self.emit.step, stage.name)
         schema = json.dumps(stage.output_model.model_json_schema(), sort_keys=True) if stage.output_model else ""
@@ -123,7 +125,8 @@ class StepContext:
         files = _readable_digest(stage) if {"Read", "Grep", "Glob"} & set(stage.builtin_tools) else ""
         if files is None:
             return None
-        h = hashlib.sha256("\0".join([stage.name, stage.system_prompt, stage.prompt, ",".join(sorted(stage.builtin_tools)),
+        asked = [stage.system_prompt, stage.prompt] if stage.checkpoint_as is None else ["checkpoint_as", stage.checkpoint_as]
+        h = hashlib.sha256("\0".join([stage.name, *asked, ",".join(sorted(stage.builtin_tools)),
                                       str(stage.max_turns), llm.model, str(llm.effort), schema, files]).encode()).hexdigest()[:24]
         return checkpoint_dir(self.project, self.emit.step) / f"{h}.json"
 

@@ -135,9 +135,23 @@ each with what it means and its design impact against the other options — area
 16x8 FIFO (~1.2 Kgate); latency −1 cycle"); leave the block empty if there are none."""
 
 
-def reformat_prompt(problems: list[str]) -> str:
-    return ("Your reply could not be used: " + "; ".join(problems) + ".\n\nReply again with the complete specification, "
-            "in exactly the required layout:\n\n" + REPLY_FORMAT)
+NO_TOOLS = ("You have no tools in this task: the intent, the template and everything else you need are in the request. Do not look "
+            "for files and do not write a tool call — answer with the document only.")
+
+
+def reformat_prompt(problems: list[str], tool_call: str | None = None) -> str:
+    """The layout retry in the writer's session. `tool_call`: the reply was a call of that tool written as text (FR-08 R5)."""
+    head = (f"Your reply was a call of {tool_call} written as text. " + NO_TOOLS) if tool_call else \
+        "Your reply could not be used: " + "; ".join(problems) + "."
+    return head + "\n\nReply again with the complete specification, in exactly the required layout:\n\n" + REPLY_FORMAT
+
+
+def retry_note(problems: list[str], tool_call: str | None = None) -> str:
+    """Appended to the whole request when the layout retry cannot continue the writer's session (its first answer came from an
+    interrupted run's checkpoint: FR-07 R2) — the retry then has the intent and the template, not only the reformat instruction."""
+    why = f"was a call of {tool_call} written as text" if tool_call else "could not be used (" + "; ".join(problems) + ")"
+    return (f"\n\nAn earlier answer to this request {why}. " + (NO_TOOLS + " " if tool_call else "")
+            + "Write the complete specification now, in exactly the layout given above.")
 
 
 def _feedback_block(feedback: list[str]) -> str:
@@ -159,13 +173,15 @@ def _template_block(template: str) -> str:
     return f"\n<spec_template>\n{template}\n</spec_template>\n"
 
 
-def port_intent(intent: str, documents: str) -> str:
+def port_intent(intent: str, documents: str, to_read: bool = True) -> str:
     """The 'intent' of a spec ported from the user's own documents (imported): the documents are the source of truth,
-    the template gives the structure."""
+    the template gives the structure. `to_read`: some documents are listed to read (not inline): the stage has file tools; without, the
+    prompt invites no reading (FR-08 R5)."""
     head = (f"{intent.strip()}\n\n" if intent.strip() else "")
+    how = ("read every listed file fully yourself — HTML and PDF included — before writing" if to_read else
+           "they are all below, in full")
     return f"""\
-{head}Port the user's own specification documents below into the template (read every listed file fully \
-yourself — HTML and PDF included — before writing): every section of the template, \
+{head}Port the user's own specification documents below into the template ({how}): every section of the template, \
 in its order, with its fields. The documents are the source of truth: carry over every fact they state \
 (signal tables, burst types, encodings, parameters and defaults, latencies, error conditions, corner cases), \
 reworded into the section it belongs to — do not drop, weaken or invent behaviour. Keep module names and \

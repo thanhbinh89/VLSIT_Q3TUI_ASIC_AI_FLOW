@@ -244,7 +244,7 @@ class Engine:
         """This process's changes into pipeline.json, merged with what runs of other flows wrote meanwhile (`merge_states`)."""
         if self.read_only:
             return
-        other = self.other_run()
+        other = self.owner_run()
         if other:  # another process runs this flow and owns its state: this one only watches
             if not getattr(self, "_warned_watch", False):
                 self._warned_watch = True
@@ -267,7 +267,7 @@ class Engine:
 
     def sync(self) -> None:
         """Between steps, while runs of other flows go on: this run's changes out, theirs in (a step they finished, a change they queued)."""
-        if self.read_only or self.other_run():
+        if self.read_only or self.owner_run():
             return
         self.save()
         self.reload()
@@ -297,6 +297,12 @@ class Engine:
     def other_run(self) -> dict | None:
         """The run of this flow in another, live process ({pid, started, flow}), or None: one run per flow."""
         return next((r for r in self.other_runs() if r["flow"] in (self.flow.name, "?")), None)
+
+    def owner_run(self) -> dict | None:
+        """The run of this flow in another process that owns the state (only it saves pipeline.json): `other_run`, unless that run was
+        cancelled and its process is only ending (phase `cancelled`: it saves nothing any more)."""
+        other = self.other_run()
+        return None if other and other.get("phase") == "cancelled" else other
 
     def _take_lock(self, phase: str | None = None) -> None:
         """This run's lock; phase None: as this process left it (a run that takes it again after a flow run inside it keeps what it holds of
@@ -579,20 +585,95 @@ class Engine:
         return lines or ["nothing waiting for review"]
 
     def request_change(self, name: str, text: str) -> str:
-        """Queue feedback for a step (also used for 'reject with feedback'); makes it stale."""
+        """Queue feedback for a step (also used for 'reject with feedback'); makes it stale.
+
+        A request naming several units of the step (`[rtl:a] …` / `[rtl:b] …` paragraphs, or `[rtl:a] [rtl:b] …`: steps.common.scope_parts)
+        is queued as one request per unit, each with its own text, and each is checked by the step on its own (FR-08 R1). While a run of
+        this flow goes on in another process (it owns the state: `save` writes nothing here), the request is handed to that run, which takes
+        it before its next step (FR-08 R2). The answer names the units it was queued for."""
+        from q3tui.steps.common import scope_parts
+
         step = self.step(name)
         if not step.implemented:
             raise EngineError(f"'{name}' is not implemented yet")
-        why = step.refuse_change(self, text)
-        if why:
-            self.bus.emit("warning", name, message=f"change request refused: {why}")
-            return f"refused: {why}"
-        self.state.feedback.setdefault(name, []).append(text.strip())
+        parts = [(u, t if u is None else f"[{name}:{u}] {t}".strip()) for u, t in scope_parts(text.strip(), name)]
+        kept, refused = [], []
+        for unit, part in parts:
+            why = step.refuse_change(self, part)
+            if why:
+                refused.append((unit, why))
+                self.bus.emit("warning", name, message=f"change request refused: {why}")
+            else:
+                kept.append((unit, part))
+        if not kept:
+            return "refused: " + "; ".join(dict.fromkeys(why for _, why in refused))
+        units = list(dict.fromkeys(u for u, _ in kept if u is not None))
+        what = (f" (unit{'s' if len(units) > 1 else ''} {', '.join(units)}"
+                + (" and the whole step" if any(u is None for u, _ in kept) else "") + ")") if units else ""
+        also = ("; refused: " + "; ".join(f"[{name}:{u}] {why}" if u else why for u, why in refused)) if refused else ""
+        other = None if self.read_only else self.owner_run()
+        if other:
+            self._queue_op({"op": "change", "step": name, "text": text.strip(), "parts": [p for _, p in kept]})
+            return (f"queued change for {name}{what}; a run of {self.flow.name} is going on in process {other['pid']}: it takes the change "
+                    f"before its next step (the step re-runs in that run when it comes to it, else on the next `run`){also}")
+        for _, part in kept:
+            self.state.feedback.setdefault(name, []).append(part)
         if self.gate_required(step):
             self.state.gates[name] = GateRecord(status="open")
         self.save()
         self.bus.emit("gate_resolved", name, gate=name, decision="changes_requested", feedback=text)
-        return f"queued change for {name}; it will re-run on the next `run`"
+        return f"queued change for {name}{what}; it will re-run on the next `run`{also}"
+
+    # -- what other processes queue while a run of this flow goes on (FR-08 R2) ----------------------------------------------
+
+    @property
+    def queue_path(self) -> Path:
+        return self.project.state_dir / f"queue.{re.sub(r'[^A-Za-z0-9_.-]', '_', self.flow.name)}.json"
+
+    def queued(self) -> list[dict]:
+        """The changes and answers other processes handed to the run of this flow, not taken yet ({op, step|id, text, pid, at})."""
+        try:
+            ops = json.loads(self.queue_path.read_text())
+        except (OSError, ValueError):
+            return []
+        return ops if isinstance(ops, list) else []
+
+    def _queue_op(self, op: dict) -> None:
+        import fcntl
+
+        self.project.ensure_state_dir()
+        with open(self.project.state_dir / "pipeline.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)  # (the run takes them under the same lock)
+            ops = [*self.queued(), {**op, "pid": os.getpid(), "at": datetime.now().isoformat(timespec="seconds")}]
+            tmp = self.queue_path.with_name(self.queue_path.name + ".tmp")
+            tmp.write_text(json.dumps(ops, indent=1))
+            os.replace(tmp, self.queue_path)
+        self.bus.emit("log", op.get("step"), message=f"{op['op']} handed to the run of {self.flow.name} going on in another process")
+
+    def apply_queued(self) -> int:
+        """Take the changes and answers queued for this flow's run (by another process while it went on) and apply them here, as if they were
+        given here. Called by the run that owns the state: when it starts, before each step and when it ends. Returns how many."""
+        if self.read_only or not self.queue_path.is_file() or self.owner_run():
+            return 0
+        import fcntl
+
+        with open(self.project.state_dir / "pipeline.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            ops = self.queued()
+            self.queue_path.unlink(missing_ok=True)
+        for op in ops:
+            who = f"queued by process {op.get('pid', '?')} at {str(op.get('at', '?')).replace('T', ' ')}"
+            try:
+                if op.get("op") == "change":
+                    said = self.request_change(op["step"], op["text"])
+                elif op.get("op") == "answer":
+                    said = self.answer(op["id"], op["text"])
+                else:
+                    continue
+                self.bus.emit("log", op.get("step"), message=f"{who}: {said}")
+            except (EngineError, KeyError) as exc:
+                self.bus.emit("warning", op.get("step"), message=f"a {op.get('op', '?')} {who} could not be applied: {exc}")
+        return len(ops)
 
     def _close_question(self, step: str, q: dict, answer: str, how: str) -> None:
         self.state.closed_questions.setdefault(step, {})[q["id"]] = {
@@ -610,6 +691,13 @@ class Engine:
 
     def answer(self, question_id: str, text: str) -> str:
         current = {q["id"]: q for q in self.questions()}
+        other = None if self.read_only else self.owner_run()
+        if other:  # that run owns the state (and may be running the step that asked): it takes the answer before its next step (FR-08 R2)
+            if question_id not in current:
+                raise EngineError(f"unknown question '{question_id}'")
+            self._queue_op({"op": "answer", "step": current[question_id].get("step"), "id": question_id, "text": text.strip()})
+            return (f"answer to {question_id} queued; a run of {self.flow.name} is going on in process {other['pid']}: it takes the answer "
+                    f"before its next step")
         for step in self.steps:
             answer_fn = getattr(step, "answer", None)
             if answer_fn and answer_fn(self, question_id, text):
@@ -1056,6 +1144,27 @@ class Engine:
         finally:
             self._give_design(turn)
 
+    async def _stop_tools(self, owner: object, emit) -> None:
+        """Stop the tools a step's run still runs (eda.base.stop_tools: SIGTERM to each process group, SIGKILL after a grace period) and
+        wait until they are gone — in a worker thread, shielded from the cancel that got here; a second interrupt stops them at once."""
+        from q3tui.eda.base import live_tools, stop_tools
+
+        groups = live_tools(owner)
+        if not groups:
+            return
+        emit("log", message=f"stopping the {len(groups)} tool process(es) it started (SIGTERM, then SIGKILL)")
+        left = None
+        try:
+            with anyio.CancelScope(shield=True):
+                left = await anyio.to_thread.run_sync(lambda: stop_tools(owner))
+        finally:
+            if left is None:  # (interrupted again while waiting: no grace)
+                left = stop_tools(owner, grace_s=0.5)
+            if left:
+                emit("warning", message=f"tool process group(s) {', '.join(map(str, left))} did not stop: stop them by hand (kill -9 -<group>)")
+            else:
+                emit("log", message="its tools were stopped")
+
     async def _run_step(self, step: StepDef, regenerate: bool) -> None:
         emit = self.bus.scoped(step.name)
         rec = self.state.step(step.name)
@@ -1080,6 +1189,10 @@ class Engine:
         checkpoints = checkpoint_dir(self.project, step.name)
         if regenerate:
             shutil.rmtree(checkpoints, ignore_errors=True)
+        from q3tui.eda.base import TOOL_OWNER
+
+        tools_of = object()  # (the tools this run of the step starts carry it: a cancel stops them, FR-08 R3)
+        owner_token = TOOL_OWNER.set(tools_of)
         try:
             await step.run(ctx)
             if fspec and fspec.passes:  # the flow file's pass conditions: a step that does not meet them has failed
@@ -1091,6 +1204,9 @@ class Engine:
         except BaseException as exc:
             while isinstance(exc, BaseExceptionGroup) and all(isinstance(e, (StepFailed, BaseExceptionGroup)) for e in exc.exceptions):
                 exc = exc.exceptions[0]  # (a step's own failures raised inside a task group: the failure, not the wrapper)
+            # the tools it still runs (cancelled: the one it waited for; failed: those of its other tasks) are stopped before it is recorded
+            # cancelled / failed: a run that ended leaves no tool behind (FR-08 R3)
+            await self._stop_tools(tools_of, emit)
             self._running.discard(step.name)
             self.state.total_cost_usd += ctx.cost_usd
             if isinstance(exc, StepFailed):  # its own checks failed: replaying the same answers would fail the same way
@@ -1107,6 +1223,8 @@ class Engine:
                 self.save()
                 emit("step_finished", status="cancelled")
             raise exc
+        finally:
+            TOOL_OWNER.reset(owner_token)
         self._running.discard(step.name)
         shutil.rmtree(checkpoints, ignore_errors=True)  # finished: nothing to resume
         if feedback:
@@ -1236,18 +1354,71 @@ class Engine:
             self.bus.emit("error", message="read-only: this TUI only looks (start it without --read-only to run)")
             return "blocked"
         other = self.other_run()
+        if other and other.get("phase") == "cancelled":
+            other = await self._wait_cancelled(other)
         if other:
-            self.bus.emit("error", message=f"a run of {self.flow.name} is already going on in another process (pid {other['pid']}, started "
-                                           f"{other.get('started', '?').replace('T', ' ')}): watch it, or stop it first")
+            if other.get("phase") == "cancelled":
+                self.bus.emit("error", message=f"a cancelled run of {self.flow.name} (pid {other['pid']}) has not ended after "
+                                               f"{self.CANCEL_WAIT_S:.0f} s: its process is still there — wait for it, or stop it (kill {other['pid']})")
+            else:
+                self.bus.emit("error", message=f"a run of {self.flow.name} is already going on in another process (pid {other['pid']}, started "
+                                               f"{other.get('started', '?').replace('T', ' ')}): watch it, or stop it first")
             return "blocked"
         self._take_lock()
         token = RUN_LOCK.set(self.lock_path) if RUN_LOCK.get() is None else None  # (a flow run inside another run: the outer one's lock)
+        cancelled = False
         try:
             return await self._run_locked(start, stop, only, yes, regenerate)
+        except BaseException as exc:
+            cancelled = not isinstance(exc, Exception)
+            raise
         finally:
             if token is not None:
                 RUN_LOCK.reset(token)
-            self._drop_lock()
+            self._apply_queued_quietly()  # (what other processes queued during the last step)
+            if cancelled and self.exits_on_cancel:
+                self._keep_lock_cancelled()
+            else:
+                self._drop_lock()
+                self._apply_queued_quietly()  # (one queued while the lock went: no run owns the state now, this process takes it)
+
+    # a cancelled run of a CLI process ends with the process: its lock stays (phase `cancelled`) until then, so that a run started meanwhile
+    # waits for it (FR-08 R4) — the TUI goes on after a stop and drops it at once (its tools are stopped before the step is recorded cancelled)
+    exits_on_cancel = False
+    CANCEL_WAIT_S = 120.0  # how long a run waits for a cancelled run's process to end
+
+    def _keep_lock_cancelled(self) -> None:
+        import atexit
+
+        try:
+            info = json.loads(self.lock_path.read_text())
+            if int(info["pid"]) != os.getpid():
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        info.update(phase="cancelled", cancelled=datetime.now().isoformat(timespec="seconds"))
+        info.pop("step", None)
+        tmp = self.lock_path.with_name(self.lock_path.name + ".tmp")
+        tmp.write_text(json.dumps(info))
+        os.replace(tmp, self.lock_path)
+        atexit.register(self._drop_lock)  # (after the interpreter waited for the threads: the process is really ending)
+
+    async def _wait_cancelled(self, other: dict) -> dict | None:
+        """A cancelled run's process that is still ending (stopping its tools, finishing its threads): wait for it, at most CANCEL_WAIT_S.
+        Returns the run of this flow in another process after that (None: there is none)."""
+        self.bus.emit("log", None, message=f"a cancelled run of {self.flow.name} (pid {other['pid']}) is still ending: waiting for it "
+                                           f"(at most {self.CANCEL_WAIT_S:.0f} s)")
+        end = anyio.current_time() + self.CANCEL_WAIT_S
+        while other and other.get("phase") == "cancelled" and anyio.current_time() < end:
+            await anyio.sleep(min(self.WAIT_S, max(0.05, end - anyio.current_time())))
+            other = self.other_run()
+        return other
+
+    def _apply_queued_quietly(self) -> None:
+        try:
+            self.apply_queued()
+        except Exception as exc:  # noqa: BLE001 - never hides how the run ended
+            self.bus.emit("warning", None, message=f"the changes queued for this run could not be taken: {describe_error(exc)}")
 
     def auto_reviews(self) -> bool:
         """Auto approve in the wide sense (project switches `pipeline.auto_approve` / `auto_answer`, or this run's --yes):
@@ -1338,6 +1509,7 @@ class Engine:
         self.bus.emit("run_started", steps=selected, run_dir=str(run_dir))
         outcome: Outcome = "complete"
         self._apply_old_deferred()
+        self._apply_queued_quietly()  # (changes / answers handed to a run of this flow that ended before it took them)
         try:
             outcome = await self._drive(selected, yes, regenerate)
         except StepFailed as exc:
@@ -1358,6 +1530,7 @@ class Engine:
         first = selected[0]
         started = False
         for step in self.steps:
+            self._apply_queued_quietly()  # (a change / an answer another process queued for this run meanwhile: FR-08 R2)
             if self.other_runs():
                 self.sync()  # (runs of other flows: a step they finished, a change request they queued)
             view = self.evaluate(step)

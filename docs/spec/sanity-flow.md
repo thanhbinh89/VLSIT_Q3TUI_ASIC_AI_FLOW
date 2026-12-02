@@ -210,7 +210,7 @@ runs (`tui/failures.memory_peaks`):
 |---|---|---|
 | resets: port, active low / high, async / sync | `create_reset -async\|-sync -sense low\|high <port>` (replaces the resets guessed from the SDC / RTL; `options.resets` wins) | after the SDC |
 | black boxes: memories with no reset, models | `set_blackbox -designs {…}` (with `options.blackbox`) | before `analyze` |
-| … and the clock of their pins (empty: the only clock) | `set_output_delay` / `set_input_delay -clock {…} 0 [get_pins {…}]` on every instance's data pins (code finds the instances and the pins, not the clocks / resets, with pyslang: `blackbox_pins`) — else every pin is `SETUP_BBOXPIN_UNCONSTRAINED` | after the SDC |
+| … and the clock of their pins (empty: the only clock) | `set_output_delay` / `set_input_delay -clock {…} 0 [get_pins {…}]` on every instance's data pins (code finds the instances and the pins, not the clocks / resets, with pyslang: `blackbox_pins`; an instance inside a generate block is named with its scope, as VC Static names it: `gen_rd_ctx[0].u_ctx/u_sram/i_wr_en` — FR-08 R6; a setup written before keeps its old names until the setup step runs again) — else every pin is `SETUP_BBOXPIN_UNCONSTRAINED` | after the SDC |
 | quasi-static signals: configuration written before start, then held | `create_static -name {u_inst/signal}` (`u_inst.signal` written with `/`) | after the SDC |
 | constants: test / mode inputs tied in operation | `set_case_analysis 0\|1 [get_ports {…}]` | after the SDC |
 | reset synchronizers of the design | `set_rdc_synchronizer -sync_cell {…} -min_depth n -max_depth n` | RDC only |

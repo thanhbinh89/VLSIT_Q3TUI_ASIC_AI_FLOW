@@ -71,6 +71,9 @@ class Stage:
     notes_file: Path | None = None  # the role's NOTES.md: always writable, whatever the task's own tools
     submit_tool: bool = False  # the result comes through the role's `submit` tool, not the SDK's structured output
     text_json: bool = False  # the result as a JSON block in the reply (after the SDK's structured output failed)
+    # what the answer depends on, in place of the prompt and the session (StepContext._checkpoint): a follow-up in a session whose answer is a
+    # function of the earlier answer and the follow-up's text is kept for an interrupted run under this key, like a fresh stage
+    checkpoint_as: str | None = None
 
     @property
     def allowed_dirs(self) -> list[Path]:
@@ -265,6 +268,22 @@ def capped(tool: SdkMcpTool, limit: int) -> SdkMcpTool:
     return dataclasses.replace(tool, handler=wrapped)
 
 
+READ_TOOLS = {"Read", "Grep", "Glob", "Bash", *WRITE_TOOLS}
+
+NO_FILE_TOOLS = ("\n\nThis task has no file tools (no Read, Grep, Glob or Bash): everything it needs is in this message. Do not try to read "
+                 "files or look around the project, and never write a tool call as text.")
+
+
+def written_tool_call(text: str) -> str | None:
+    """The tool a reply calls in plain text (`<invoke name="Glob">`, `<tool_use>` …) — what a model without tools writes when its prompt
+    invites it to look around (FR-08 §1.4: the spec writer's first answer). None: no such call."""
+    m = re.search(r"<(?:\w+:)?invoke\s+name=[\"']?([\w.-]+)", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"<(?:\w+:)?(?:tool_use|function_calls|tool_call)\b", text)
+    return "a tool" if m else None
+
+
 def access_note(stage: Stage) -> str:
     """What this task may not read, and where to search."""
     if not stage.deny_dirs:
@@ -302,8 +321,14 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
         allowed.append(f"mcp__{server.name}")
 
     # a role session's system prompt is its charter, the same for every task (the prompt cache): the access note
-    # goes into the task's message instead (llm/roles.py)
-    system_prompt = stage.system_prompt if stage.role else stage.system_prompt + access_note(stage)
+    # goes into the task's message instead (llm/roles.py). A stage without file tools gets no note on where to search: the spec writer took
+    # "Search (Grep / Glob) inside these folders" as an invitation and wrote a Glob call as its answer (FR-08 §1.4)
+    if stage.role:
+        system_prompt = stage.system_prompt
+    elif READ_TOOLS & set(stage.builtin_tools):
+        system_prompt = stage.system_prompt + access_note(stage)
+    else:
+        system_prompt = stage.system_prompt + ("" if stage.sdk_tools else NO_FILE_TOOLS)
 
     # the step's own model / effort when one is set (llm.steps.<step>), else the global ones
     llm = cfg.llm.for_stage(emit.step if emit is not None else None, stage.name)
@@ -352,14 +377,24 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
     )
 
 
+LIMIT_HIT = "Output token limit hit"
+
+
 async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, emit: StepEmitter
-                      ) -> tuple[ResultMessage | None, list[str], str | None]:
+                      ) -> tuple[ResultMessage | None, list[str], str | None, str | None]:
     """One query, streamed as events. Like Claude Code: the model decides how long it thinks and the effort stays what
-    was configured — no thinking limit, no watchdog, no lowered effort (only llm.timeout_s bounds a stage)."""
+    was configured — no thinking limit, no watchdog, no lowered effort (only llm.timeout_s bounds a stage).
+
+    Returns (result, every text block, the session's last message, the answer when the output token limit split it). An answer that
+    reaches the limit goes on in new responses and the SDK's `result` holds only the last part: the parts of the last answer (the text
+    since the last tool result) are joined as they came, without separators (FR-07 R1: a spec that started before the limit lost its
+    beginning). None: the answer came in one piece (`result.result` is all of it)."""
     from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolUseBlock, UserMessage
 
     result: ResultMessage | None = None
     texts: list[str] = []
+    answer: list[str] = []  # the text blocks of the last answer, across the continuations of a split
+    splits = 0  # output-limit continuations of that answer
     last_progress = 0.0
     last_uuid: str | None = None
     async for message in query(prompt=prompt, options=options):
@@ -374,19 +409,28 @@ async def _query_once(prompt: str, options: ClaudeAgentOptions, stage: Stage, em
                 emit("progress", stage=stage.name, thinking_tokens=(message.data or {}).get("estimated_tokens"))
             continue
         emit("sdk", stage=stage.name, message=_jsonable(message))
-        if isinstance(message, UserMessage) and "Output token limit hit" in str(message.content)[:200]:
-            emit("log", message=f"{stage.name}: the answer hit the output token limit; the model continues in a new response")
+        if isinstance(message, UserMessage):
+            if LIMIT_HIT in str(message.content)[:200]:
+                emit("log", message=f"{stage.name}: the answer hit the output token limit; the model continues in a new response")
+                splits += 1
+            else:  # a tool result (or the prompt): the text after it is a new answer
+                answer, splits = [], 0
         if isinstance(message, AssistantMessage):
             last_uuid = getattr(message, "uuid", None) or last_uuid
             for block in message.content:
                 if isinstance(block, TextBlock) and block.text.strip():
                     texts.append(block.text)
+                    answer.append(block.text)
                     emit("llm_text", stage=stage.name, text=block.text.strip())
                 elif isinstance(block, ToolUseBlock) and block.name != "StructuredOutput":
                     emit("tool_call", stage=stage.name, tool=block.name, input=_short(block.input))
         elif isinstance(message, ResultMessage):
             result = message
-    return result, texts, last_uuid
+    joined = None
+    if splits and len(answer) > 1:
+        joined = "".join(answer)
+        emit("log", message=f"{stage.name}: the answer came in {len(answer)} parts (output token limit): joined, {len(joined)} characters")
+    return result, texts, last_uuid, joined
 
 
 # A resumed (or forked) session reports the session's running totals, not this query's: every result is recorded
@@ -425,14 +469,15 @@ def _summary_only(model) -> bool:
     return "summary" in fields and all(not f.is_required() for n, f in fields.items() if n != "summary")
 
 
-def _validate(stage: Stage, result: ResultMessage, texts: list[str]) -> tuple[BaseModel | None, str | None]:
-    """Return (output, error). error is a message suitable to send back to the model."""
+def _validate(stage: Stage, result: ResultMessage, reply: str) -> tuple[BaseModel | None, str | None]:
+    """Return (output, error). error is a message suitable to send back to the model. `reply`: the answer's text (all of it when the
+    output token limit split it)."""
     data = result.structured_output
     if data is None:
         try:
-            data = _extract_json(result.result or "\n".join(texts))
+            data = _extract_json(reply)
         except (ValueError, json.JSONDecodeError):
-            text = (result.result or "\n".join(texts)).strip()
+            text = reply.strip()
             if text and _summary_only(stage.output_model):
                 # an end-of-session answer whose fields all have defaults (the work is on disk, checked by code):
                 # the text is the summary — re-asking would re-send the whole session for nothing
@@ -509,7 +554,7 @@ async def _run_stage(stage: Stage, cfg: Config, emit: StepEmitter, options) -> S
     with anyio.fail_after(stage.timeout_s or cfg.llm.timeout_s):
         for attempt in range(OUTPUT_RETRIES + 1):
             try:
-                result, texts, last_uuid = await _query_once(prompt, options, stage, emit)
+                result, texts, last_uuid, joined = await _query_once(prompt, options, stage, emit)
             except ClaudeSDKError as exc:  # e.g. max turns reached, CLI process failure
                 raise StageError(f"{stage.name}: {str(exc).splitlines()[0]}", total_cost) from exc
             if result is None:
@@ -533,10 +578,10 @@ async def _run_stage(stage: Stage, cfg: Config, emit: StepEmitter, options) -> S
                                         f"(over llm.stage_token_budget {cfg.llm.stage_token_budget / 1e6:.1f}M) — see `q3tui stats`")
             if result.is_error:
                 raise StageError(f"{stage.name}: {result.subtype} — {result.result or result.errors}", total_cost)
+            reply = joined if joined is not None else (result.result or "\n".join(texts))
             if stage.output_model is None or stage.submit_tool:  # (text_json: validated below from the text)
-                return StageResult(result.result or "\n".join(texts), None, total_cost, turns, result.session_id, options.effort,
-                                   context, last_uuid)
-            output, error = _validate(stage, result, texts)
+                return StageResult(reply, None, total_cost, turns, result.session_id, options.effort, context, last_uuid)
+            output, error = _validate(stage, result, reply)
             if output is not None:
                 return StageResult(result.result or "", output, total_cost, turns, result.session_id, options.effort, context,
                                    last_uuid)

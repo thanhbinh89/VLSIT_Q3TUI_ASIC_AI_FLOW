@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import os
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -112,6 +114,52 @@ class ToolEnv:
         return proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else None
 
 
+# The tools this process runs right now (FR-08 R3). A tool runs in a session (and process group) of its own, so the terminal's Ctrl-C never
+# reaches it, and a cancelled step stops waiting for the thread that runs it: without this, a cancelled run left Design Compiler running
+# (and the q3tui process alive, waiting for that thread at exit), and a second Ctrl-C left it with PPID 1. `TOOL_OWNER` names who runs the
+# tool (the engine sets it to its run of a step; anyio's worker threads see it): a cancelled step stops only its own tools.
+TOOL_OWNER: contextvars.ContextVar[object | None] = contextvars.ContextVar("q3tui_tool_owner", default=None)
+_LIVE: dict[int, object | None] = {}  # process group -> its owner
+_LIVE_LOCK = threading.Lock()
+_ALL = object()
+STOP_GRACE_S = 5.0  # SIGTERM, then SIGKILL after this
+
+
+def live_tools(owner: object = _ALL) -> list[int]:
+    """The process groups of the tools running now (those of `owner`, else all)."""
+    with _LIVE_LOCK:
+        return [g for g, o in _LIVE.items() if owner is _ALL or o is owner]
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def stop_tools(owner: object = _ALL, grace_s: float | None = None) -> list[int]:
+    """Stop the tools this process runs (those of `owner`, else all) with everything they started: SIGTERM to each process group, SIGKILL
+    to what is left after `grace_s`. Blocks until they are gone (at most `grace_s` + 2 s); returns the groups still alive (none, normally).
+    The threads that waited for them return at once (the tool's result: no exit code)."""
+    import signal
+
+    grace = STOP_GRACE_S if grace_s is None else grace_s
+    groups = live_tools(owner)
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
+        groups = [g for g in groups if _group_alive(g)]
+        for g in groups:
+            try:
+                os.killpg(g, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        end = time.monotonic() + wait
+        while groups and time.monotonic() < end and any(_group_alive(g) for g in groups):
+            time.sleep(0.1)
+    return [g for g in groups if _group_alive(g)]
+
+
 # A tool's output goes to its log as it comes, never whole into memory: a simulation that hangs and prints every cycle
 # (a mutant that starves a channel: >2 GB in a minute) killed Q3TUI itself when it was buffered until the timeout.
 LOG_REPEAT_KEEP = 20  # an identical line is logged this many times; the rest are counted (cover hits, a looping message)
@@ -149,6 +197,8 @@ def run_command(
             log.write(f"command not found: {exc.filename}\n".encode())
             rc, timed_out = 127, False
         else:
+            with _LIVE_LOCK:
+                _LIVE[proc.pid] = TOOL_OWNER.get()  # (start_new_session: its pid is its process group)
             seen: dict[bytes, int] = {}
             tail: collections.deque[bytes] = collections.deque()
             st = {"written": 0, "tail": 0, "omitted": 0, "repeats": 0}
@@ -183,7 +233,11 @@ def run_command(
                 except ProcessLookupError:
                     pass
                 proc.wait()
-            left = _reap_group(proc.pid)  # (what the tool started and left running: a server whose client crashed, a background job)
+            try:
+                left = _reap_group(proc.pid)  # (what the tool started and left running: a server whose client crashed, a background job)
+            finally:
+                with _LIVE_LOCK:
+                    _LIVE.pop(proc.pid, None)
             reader.join(timeout=30)
             if st["omitted"]:
                 log.write(f"\n[q3tui: {st['omitted']} bytes of output left out here]\n".encode())
