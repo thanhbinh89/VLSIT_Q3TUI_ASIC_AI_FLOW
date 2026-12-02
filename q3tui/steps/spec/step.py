@@ -331,18 +331,23 @@ class SpecStep(StepDef):
         an interrupted run's checkpoint there is no session (FR-07 R2): the whole request again with the reason appended — never the
         reformat instruction alone (a session holding only that answered "I don't have the earlier request", or wrote the spec of another
         block). The retry is kept for an interrupted run under the first answer (`checkpoint_as`, FR-07 R3): a stop in spec_review does not
-        pay it again, whether the next run can continue the session or not."""
+        pay it again, whether the next run can continue the session or not. A reply that is a tool call written as text (the writer has no
+        tools: FR-08 R5) is asked again saying so."""
         import hashlib
 
-        ctx.emit("warning", message=f"spec reply not in the expected layout ({'; '.join(problems)}); asking again")
-        follow = prompts.reformat_prompt(problems)
+        from q3tui.llm.runtime import written_tool_call
+
+        tool = None if first.builtin_tools else written_tool_call(res.text)  # (with tools, a call written as text is just a bad layout)
+        what = f"a call of {tool} written as text; this task has no tools" if tool else "; ".join(problems)
+        ctx.emit("warning", message=f"spec reply not in the expected layout ({what}); asking again")
+        follow = prompts.reformat_prompt(problems, tool)
         key = hashlib.sha256("\0".join([first.system_prompt, first.prompt, res.text, follow]).encode()).hexdigest()
         if res.session_id:
             again = stage("spec_write", follow, prompts.WRITER, output=None, resume=res.session_id)
         else:
             ctx.emit("log", message="spec_write: its first answer was kept from the interrupted run (no session to continue): asking again "
                                     "with the whole request")
-            again = stage("spec_write", prompt + prompts.retry_note(problems), prompts.WRITER, output=None)
+            again = stage("spec_write", prompt + prompts.retry_note(problems, tool), prompts.WRITER, output=None)
         again.checkpoint_as = key
         return await ctx.llm(again)
 
@@ -355,7 +360,7 @@ class SpecStep(StepDef):
         refs_tools = False
         if refs:  # your own documents: ported into the template (they are the source of truth)
             block, refs_tools = self._references_block(engine)
-            intent = prompts.port_intent(intent, block)
+            intent = prompts.port_intent(intent, block, to_read=refs_tools)
         previous = self._questions(engine)
         existing = spec_path.read_text() if spec_path.is_file() and not ctx.regenerate else None
         tdesc = describe(template)

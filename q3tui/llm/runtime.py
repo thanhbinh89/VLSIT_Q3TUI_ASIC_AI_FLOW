@@ -268,6 +268,22 @@ def capped(tool: SdkMcpTool, limit: int) -> SdkMcpTool:
     return dataclasses.replace(tool, handler=wrapped)
 
 
+READ_TOOLS = {"Read", "Grep", "Glob", "Bash", *WRITE_TOOLS}
+
+NO_FILE_TOOLS = ("\n\nThis task has no file tools (no Read, Grep, Glob or Bash): everything it needs is in this message. Do not try to read "
+                 "files or look around the project, and never write a tool call as text.")
+
+
+def written_tool_call(text: str) -> str | None:
+    """The tool a reply calls in plain text (`<invoke name="Glob">`, `<tool_use>` …) — what a model without tools writes when its prompt
+    invites it to look around (FR-08 §1.4: the spec writer's first answer). None: no such call."""
+    m = re.search(r"<(?:\w+:)?invoke\s+name=[\"']?([\w.-]+)", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"<(?:\w+:)?(?:tool_use|function_calls|tool_call)\b", text)
+    return "a tool" if m else None
+
+
 def access_note(stage: Stage) -> str:
     """What this task may not read, and where to search."""
     if not stage.deny_dirs:
@@ -305,8 +321,14 @@ def build_options(stage: Stage, cfg: Config, emit: StepEmitter | None = None) ->
         allowed.append(f"mcp__{server.name}")
 
     # a role session's system prompt is its charter, the same for every task (the prompt cache): the access note
-    # goes into the task's message instead (llm/roles.py)
-    system_prompt = stage.system_prompt if stage.role else stage.system_prompt + access_note(stage)
+    # goes into the task's message instead (llm/roles.py). A stage without file tools gets no note on where to search: the spec writer took
+    # "Search (Grep / Glob) inside these folders" as an invitation and wrote a Glob call as its answer (FR-08 §1.4)
+    if stage.role:
+        system_prompt = stage.system_prompt
+    elif READ_TOOLS & set(stage.builtin_tools):
+        system_prompt = stage.system_prompt + access_note(stage)
+    else:
+        system_prompt = stage.system_prompt + ("" if stage.sdk_tools else NO_FILE_TOOLS)
 
     # the step's own model / effort when one is set (llm.steps.<step>), else the global ones
     llm = cfg.llm.for_stage(emit.step if emit is not None else None, stage.name)
