@@ -199,9 +199,6 @@ def spec_block(project, docs: list[Path] | None = None, limit: int = 150_000) ->
     return "\n\n".join(parts) or "(no specification documents)", bool(rest)
 
 
-_SCOPE = re.compile(r"^\[(\w+):([\w.-]+)\]\s*")
-
-
 def scoped(step: str, unit: str, text: str) -> str:
     """A change request for one unit of a step (a module, a block, the checker …): `[rtl:fifo] …`. The unit is made a
     single token: one with spaces or brackets (`apb_slave_checker.sv (REQ_001_pready_const)`) was no scope at all and
@@ -210,16 +207,47 @@ def scoped(step: str, unit: str, text: str) -> str:
     return f"[{step}:{unit}] {text}"
 
 
+def _tag_runs(step: str) -> re.Pattern:
+    """A run of `[<step>:<unit>]` tags at the start of a line (after blanks or a list mark): where one unit's part of a request starts."""
+    tag = rf"\[{re.escape(step)}:[\w.-]+\]"
+    return re.compile(rf"^[ \t]*(?:(?:[-*•]|\d+[.)])[ \t]+)?((?:{tag}[ \t]*)+)", re.M)
+
+
+def scope_parts(text: str, step: str) -> list[tuple[str | None, str]]:
+    """A change request for `step` as [(unit, its text)], unit None: the whole step (FR-08 R1). Tags `[<step>:<unit>]` at the start of
+    the text, or at the start of a line (a paragraph, a list item), each start a unit's part, which runs to the next such tag; a run of
+    tags (`[rtl:a] [rtl:b] text`, or a tag alone on its line before the next) gives the same text to each of them; the text before the
+    first tag (a heading) is given to every unit named. A tag inside a line is text. No tag: [(None, text)], as before."""
+    runs = list(_tag_runs(step).finditer(text))
+    if not runs:
+        return [(None, text)]
+    unit_re = re.compile(rf"\[{re.escape(step)}:([\w.-]+)\]")
+    preamble = text[:runs[0].start()].strip()
+    parts: list[tuple[str | None, str]] = []
+    pending: list[str] = []
+    for i, m in enumerate(runs):
+        pending += unit_re.findall(m.group(1))
+        body = text[m.end():runs[i + 1].start() if i + 1 < len(runs) else len(text)].strip()
+        if not body and i + 1 < len(runs):
+            continue  # (a tag alone on its line: the next part's text is its text too)
+        if preamble:
+            body = f"{preamble}\n\n{body}" if body else preamble
+        parts += [(u, body) for u in dict.fromkeys(pending)]
+        pending = []
+    return parts
+
+
 def split_feedback(feedback: list[str], step: str) -> tuple[dict[str, list[str]], list[str]]:
-    """({unit: its change requests}, change requests for the whole step). Only the named units re-run."""
+    """({unit: its change requests}, change requests for the whole step). Only the named units re-run. A request naming several units
+    (`scope_parts`: one queued before the requests were split, or written into pipeline.json) gives each its own part."""
     by_unit: dict[str, list[str]] = {}
     general: list[str] = []
     for f in feedback:
-        m = _SCOPE.match(f)
-        if m and m.group(1) == step:
-            by_unit.setdefault(m.group(2), []).append(f[m.end():])
-        else:
-            general.append(f)
+        for unit, text in scope_parts(f, step):
+            if unit is None:
+                general.append(text)
+            else:
+                by_unit.setdefault(unit, []).append(text)
     return by_unit, general
 
 
