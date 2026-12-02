@@ -140,6 +140,13 @@ def reformat_prompt(problems: list[str]) -> str:
             "in exactly the required layout:\n\n" + REPLY_FORMAT)
 
 
+def retry_note(problems: list[str]) -> str:
+    """Appended to the whole request when the layout retry cannot continue the writer's session (its first answer came from an
+    interrupted run's checkpoint: FR-07 R2) — the retry then has the intent and the template, not only the reformat instruction."""
+    return ("\n\nAn earlier answer to this request could not be used (" + "; ".join(problems) + "). Write the complete specification "
+            "now, in exactly the layout given above.")
+
+
 def _feedback_block(feedback: list[str]) -> str:
     if not feedback:
         return ""

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from q3tui.llm.runtime import Stage
+from q3tui.llm.runtime import Stage, StageResult
 from q3tui.pipeline.base import StepContext, StepDef, StepFailed
 from q3tui.core.project import read_json, write_json
 from q3tui.steps.common import Question, assign_question_ids, load_answers, render_questions, save_answer
@@ -325,6 +325,27 @@ class SpecStep(StepDef):
             more = f" (+{len(problems) - 2} more)" if len(problems) > 2 else ""
             ctx.emit("warning", message=f"section '{title}': {'; '.join(problems[:2])}{more}")
 
+    @staticmethod
+    async def _layout_retry(ctx: StepContext, first: Stage, prompt: str, res: StageResult, problems: list[str], stage) -> StageResult:
+        """The writer's reply is not in the layout: ask once more. In its session when there is one. When the first answer was replayed from
+        an interrupted run's checkpoint there is no session (FR-07 R2): the whole request again with the reason appended — never the
+        reformat instruction alone (a session holding only that answered "I don't have the earlier request", or wrote the spec of another
+        block). The retry is kept for an interrupted run under the first answer (`checkpoint_as`, FR-07 R3): a stop in spec_review does not
+        pay it again, whether the next run can continue the session or not."""
+        import hashlib
+
+        ctx.emit("warning", message=f"spec reply not in the expected layout ({'; '.join(problems)}); asking again")
+        follow = prompts.reformat_prompt(problems)
+        key = hashlib.sha256("\0".join([first.system_prompt, first.prompt, res.text, follow]).encode()).hexdigest()
+        if res.session_id:
+            again = stage("spec_write", follow, prompts.WRITER, output=None, resume=res.session_id)
+        else:
+            ctx.emit("log", message="spec_write: its first answer was kept from the interrupted run (no session to continue): asking again "
+                                    "with the whole request")
+            again = stage("spec_write", prompt + prompts.retry_note(problems), prompts.WRITER, output=None)
+        again.checkpoint_as = key
+        return await ctx.llm(again)
+
     async def _write_full(self, ctx: StepContext, template, template_path: Path, answers: dict[str, str]) -> None:
         """First draft, --regenerate, or a spec that is gone / predates the update bookkeeping: write (and review) the whole spec."""
         engine = ctx.engine
@@ -361,11 +382,11 @@ class SpecStep(StepDef):
                        + ", ".join(engine.project.rel(p) for p in others))
         # the document comes back as plain Markdown: a 250-line spec inside a JSON string breaks
         # easily (one bad escape = the whole spec written again)
-        res = await ctx.llm(stage("spec_write", prompt, prompts.WRITER, output=None))
+        first = stage("spec_write", prompt, prompts.WRITER, output=None)
+        res = await ctx.llm(first)
         draft, problems = document.parse_reply(res.text)
         if draft is None:
-            ctx.emit("warning", message=f"spec reply not in the expected layout ({'; '.join(problems)}); asking again")
-            res = await ctx.llm(stage("spec_write", prompts.reformat_prompt(problems), prompts.WRITER, output=None, resume=res.session_id))
+            res = await self._layout_retry(ctx, first, prompt, res, problems, stage)
             draft, problems = document.parse_reply(res.text)
             if draft is None:
                 raise StepFailed("the spec writer's reply is not in the expected layout: " + "; ".join(problems))
