@@ -7,7 +7,10 @@ its tag its selector matches, so one is written per selector, and only when the 
 
 from __future__ import annotations
 
+import bisect
+import functools
 import hashlib
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -44,6 +47,47 @@ class Review(BaseModel):
 
 def _glob(name: str) -> str:
     return name.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")  # (waive_cdc patterns are globs: `[7:0]` is not a range)
+
+
+# A set of bit ranges as VC Static writes an object (`Q{ [13:10] ,[8:0] }`, `Q{ [0:7][138:137] ,[0:7][135:0] }`): its only braces in a message.
+_RANGES = re.compile(r"\{\s*(?:\[\d+(?::\d+)?\])+(?:\s*,\s*(?:\[\d+(?::\d+)?\])+)*\s*\}")
+
+
+def _msg_glob(msg: str, role: str) -> str:
+    """The pattern a waiver writes after `-msg` for a message. CDC: the message itself, `{ } [ ]` escaped with `\\` (a CDC message reaches
+    here with no `* ?` and braces only around sets of bit ranges, `_pick`: the pattern matches that message only; VC Static X-2025.06 on FX1B's
+    ddrc_fe, FR-10). RDC: `{ }` → `*`, as before."""
+    if role == "rdc":
+        return _glob(msg.replace("{", "*").replace("}", "*"))
+    return _glob(msg).replace("{", "\\{").replace("}", "\\}")
+
+
+@functools.lru_cache(maxsize=8192)
+def _matcher(pattern: str) -> tuple[str, re.Pattern | None]:
+    """How a `-msg` pattern Q3TUI writes matches a whole message, as VC Static's glob does (`*` any run of characters, `?` one, `\\x` the
+    character x, anything else itself): (the text it matches, None) for a pattern without a wildcard; (the text before its first wildcard,
+    the compiled pattern) otherwise."""
+    out, lit, wild, i = [], [], False, 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\" and i + 1 < len(pattern):
+            out.append(re.escape(pattern[i + 1]))
+            lit += [] if wild else [pattern[i + 1]]
+            i += 2
+            continue
+        if c in "*?":
+            wild = True
+        else:
+            lit += [] if wild else [c]
+        out.append(".*" if c == "*" else "." if c == "?" else re.escape(c))
+        i += 1
+    return "".join(lit), (re.compile("".join(out), re.S) if wild else None)
+
+
+def _glob_match(pattern: str, text: str) -> bool:
+    """Whether a `-msg` pattern Q3TUI writes matches the whole text (`_matcher`)."""
+    lit, rx = _matcher(pattern)
+    return text == lit if rx is None else rx.fullmatch(text) is not None
 
 
 def _objects(v: dict, name: str) -> str:
@@ -122,14 +166,15 @@ def _selects(sel: tuple, w: dict) -> bool:
     if sel[0] == "from":
         to = _to_points(w)
         return sel[1] in _from_points(w) and (not to or sel[2] in to)
-    return w.get("message", "") == sel[1]  # ("msg": a message with no wildcard: the whole message)
+    return _glob_match(sel[1], w.get("message", ""))  # ("msg": the pattern as written: a CDC message matches itself only, an RDC `*` more)
 
 
 def _pick(v: dict, role: str, violations: list[dict] | None = None) -> tuple | None:
-    """The selector of a violation as data: ("filter", point) | ("from", source, destination) | ("msg", message) | None (see `selector`)."""
+    """The selector of a violation as data: ("filter", point) | ("from", source, destination) | ("msg", the pattern written, `_msg_glob`) |
+    None (see `selector`)."""
     msg = v.get("message", "")
     if role == "rdc":
-        return ("msg", msg) if msg else None
+        return ("msg", _msg_glob(msg, role)) if msg else None
     f = v.get("fields") or {}
     if v["tag"].startswith("CDC_COHERENCY") and f.get("ConvergencePoint"):
         return ("filter", f["ConvergencePoint"])
@@ -140,19 +185,22 @@ def _pick(v: dict, role: str, violations: list[dict] | None = None) -> tuple | N
         others = [w for w in violations or [] if w["tag"] == v["tag"] and w["id"] != v.get("id")]
         alone = [s for s in [first, *sorted(sources)] if not any(_selects(("from", s, dst), w) for w in others)]
         return ("from", (alone or [first])[0], dst)  # (a source no other violation of the tag has: the waiver selects this one only)
-    if "nested" in v and (f.get("SrcObject") or dst) and msg and not PLACEHOLDER.search(msg) and not set(msg) & set("{}*?"):
-        return ("msg", msg)
+    if "nested" in v and (f.get("SrcObject") or dst) and msg and not PLACEHOLDER.search(msg) and not set(_RANGES.sub("", msg)) & set("{}*?"):
+        return ("msg", _msg_glob(msg, role))  # (its braces, if any, are sets of bit ranges: written escaped, they match that text only)
     return None
 
 
 def selector(v: dict, role: str, violations: list[dict] | None = None) -> str | None:
     """What a waiver of this violation names after its `-tag`: VC Static applies the waiver to every violation of the tag it matches.
 
-    RDC: the message (`report_rdc -list` gives nothing else). CDC: the convergence point (`-filter`); the source and the destination when the
-    report gives the destination outside its lists (`-from` / `-to`); else, when the report names objects, the message (`-msg`): VC Static has
-    no from / to points for a violation whose destinations are paths of a list (CDC_COHERENCY_MULTI_SYNC: `CDC_WAIVE_OPTION_INVALID`), and
-    matches the message `report_violations -list` prints. Never a message with a placeholder Q3TUI could not fill, or with `{ } * ?` (a
-    glob that would match more). None: no selector (the decision becomes a question).
+    RDC: the message (`report_rdc -list` gives nothing else; `{ }` → `*`). CDC: the convergence point (`-filter`); the source and the
+    destination when the report gives the destination outside its lists and neither is a set of bit ranges (`-from` / `-to`); else, when the
+    report names objects, the message (`-msg`): VC Static has no from / to points for a violation whose destinations are paths of a list
+    (CDC_COHERENCY_MULTI_SYNC: `CDC_WAIVE_OPTION_INVALID`), and `-from` / `-to` never match an object written as a set of bit ranges
+    (`Q{ [0:7][138:137] ,[0:7][135:0] }`, FR-10); `-msg` matches the message `report_violations -list` prints. The message is written with
+    `[ ]` escaped, and `{ }` escaped too (the sets of bit ranges: the whole message, that violation's only). Never a message with a placeholder
+    Q3TUI could not fill, with `* ?`, or with braces that are not a set of bit ranges (a glob that could match more). None: no selector (the
+    decision becomes a question).
 
     `-from` names one source of the violation: the first, unless another violation of the tag in `violations` (the report) has it too (a
     CDC_COHERENCY_BUS_NOCONV is selected by `-from` alone), or VC Static wrote it as a set of bit ranges (`Q{ [13:10] ,[8:0] }`, which
@@ -164,7 +212,7 @@ def selector(v: dict, role: str, violations: list[dict] | None = None) -> str | 
         return f'-filter {{ConvergencePoint == "{sel[1]}"}}'
     if sel[0] == "from":
         return f"-from {{{_glob(sel[1])}}} -to {{{_glob(sel[2])}}}"
-    return f"-msg {{{_glob(sel[1].replace('{', '*').replace('}', '*'))}}}"
+    return f"-msg {{{sel[1]}}}"
 
 
 def no_selector_reason(v: dict) -> str:
@@ -188,13 +236,36 @@ def waive_command(v: dict, d: dict, role: str, violations: list[dict] | None = N
 
 def shared(violations: list[dict], role: str) -> dict[str, list[str]]:
     """{id: the ids of the report its waiver selects, itself first}, for the violations whose waiver selects others too: the same convergence
-    point, the same message, or a `-from` source another violation of the tag has as well (`_selects`)."""
+    point, a message its `-msg` pattern matches (the same message; an RDC message's `*` more), or a `-from` source another violation of the tag
+    has as well (`_selects`)."""
+    by_tag: dict[str, list[dict]] = {}
+    for w in violations:
+        by_tag.setdefault(w["tag"], []).append(w)
+    exact: dict[tuple[str, str], list[str]] = {}  # (a `-msg` without wildcard is the message itself: looked up, not compared with each)
+    for w in violations:
+        exact.setdefault((w["tag"], w.get("message", "")), []).append(w["id"])
+    texts: dict[str, tuple[list[str], list[int]]] = {}  # {tag: (its messages sorted, their places in the report)}: a pattern's literal start
     out: dict[str, list[str]] = {}
     for v in violations:
         sel = _pick(v, role, violations)
         if sel is None:
             continue
-        also = [w["id"] for w in violations if w["tag"] == v["tag"] and w["id"] != v["id"] and _selects(sel, w)]
+        same = by_tag[v["tag"]]
+        if sel[0] != "msg":
+            hits = [w["id"] for w in same if _selects(sel, w)]
+        elif (m := _matcher(sel[1]))[1] is None:
+            hits = exact.get((v["tag"], m[0]), [])
+        else:  # (a wildcard: only the messages that start with its literal start are tried, in report order)
+            if v["tag"] not in texts:
+                pairs = sorted((w.get("message", ""), n) for n, w in enumerate(same))
+                texts[v["tag"]] = ([t for t, _n in pairs], [n for _t, n in pairs])
+            keys, places = texts[v["tag"]]
+            k, near = bisect.bisect_left(keys, m[0]), []
+            while k < len(keys) and keys[k].startswith(m[0]):
+                near.append(places[k])
+                k += 1
+            hits = [same[n]["id"] for n in sorted(near) if m[1].fullmatch(same[n].get("message", ""))]
+        also = [i for i in hits if i != v["id"]]
         if also:
             out[v["id"]] = [v["id"], *also]
     return out
