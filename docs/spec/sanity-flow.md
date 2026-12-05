@@ -163,7 +163,8 @@ it), and a report read then (no `nested`) keeps that identity in the check, whic
 | a convergence point | `-filter {ConvergencePoint == "<point>"}` | `CDC_COHERENCY_RECONV_*`, `…_ASYNCSRCS_RECONV_*` |
 | a source and a destination outside its lists | `-from {<source>} -to {<destination>}` (names escaped as globs: `Q\[9\]`) | `CDC_UNSYNC_*`, `CDC_SYNC_*` (objects as fields of the block), `CDC_COHERENCY_BUS_NOCONV` (the sources of its paths) |
 | objects, its destinations only inside lists | `-msg {<message>}` | `CDC_COHERENCY_MULTI_SYNC` |
-| no object, a message with a placeholder left or with `{ } * ?` | none: the `waive` becomes `ask` | `SETUP_*` without objects |
+| objects, its source or destination a set of bit ranges (`Q{ [0:7][138:137] ,[0:7][135:0] }`) | `-msg {<message>}`, its `{ } [ ]` escaped (`Q\{ \[0:7\]\[138:137\] ,\[0:7\]\[135:0\] \}`) | `CDC_UNSYNC_DATA` of a register read from a FIFO's storage |
+| no object, a message with a placeholder left, with `* ?` or with braces that are not a set of bit ranges | none: the `waive` becomes `ask` | `SETUP_*` without objects |
 | RDC (`report_rdc -list`: the message only) | `-msg {<message>}` (`{ }` → `*`) | `RDC_*` |
 
 What VC Static X-2025.06 matches (`waive_cdc -preview` on crg, uart, timer and plic; `tests/test_sanity_fr03.py` fakes the same): `-from` the source
@@ -173,8 +174,19 @@ to point `-to` is ignored: a `CDC_COHERENCY_BUS_NOCONV` is selected by `-from` a
 never matched. `-msg` matches the whole message. So `-from` names the first source of the violation, unless it is a set of bit ranges or another violation
 of the tag has it too: then another of its sources that selects it alone.
 
-**One waiver per selector.** A waiver applies to every violation of its tag it matches (`waivers.shared`: the same convergence point or message, a source
-another violation has too). It is written once, named after its first violation (`# W_V5 selects V5, V6, …`), and only when the review waived every
+A violation whose source or destination VC Static writes as a set of bit ranges, with no other source to name (`CDC_UNSYNC_DATA` from
+`gen_afifo_r[2].u_ddrc_fe_afifo/reg_storage/Q{ [0:7][138:137] ,[0:7][135:0] }` to `u_ddrc_fe_axi_port_2/reg_r_out_data/Q{ [135:0] ,[138:137] }`),
+is waived by its whole message, with the braces of its sets of bit ranges escaped as `\{ \}` like the `\[ \]`: `-msg` matches the message as a glob
+in which `\x` is the character x, so the pattern is that message and nothing else. Measured on FX1B's `ddrc_fe` (FR-10, `waive_cdc -preview` on one of
+four such violations): the exact set-of-ranges string given to `-from`, or one of its ranges (`Q\[0:7\]\[135:0\]`), selects nothing; the escaped whole
+message selects that violation alone, as do the object up to its `{` with a `*` (`-from {…/reg_storage*}`, `-to {…/reg_r_out_data*}`) and the
+message with `{ }` → `*`. Q3TUI writes the escaped message: it names the violation's bit ranges too, so it selects no other violation of the same
+registers, and what it selects is plain text equality. The model of the matching (`waivers._selects`) reads every `-msg` as the pattern written: a
+CDC message matches itself only; an RDC message's `*` (its `{ }`) matches every violation of the tag whose message fits, and the grouping below
+counts those too.
+
+**One waiver per selector.** A waiver applies to every violation of its tag it matches (`waivers.shared`: the same convergence point, a message its
+`-msg` pattern matches, a source another violation has too). It is written once, named after its first violation (`# W_V5 selects V5, V6, …`), and only when the review waived every
 violation it selects. Otherwise the waived ones become `ask` ("V1 can be waived only together with V2, which stays open. Accept V1 as open?") and no
 waiver is written: their own decision is kept with them (`shared`) and taken up again by the next review, so once the others are waived too, one waiver
 covers them all.
