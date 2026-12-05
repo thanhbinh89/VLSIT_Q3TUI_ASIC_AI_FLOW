@@ -48,7 +48,8 @@ In the TUI: step `cdc_waivers` / `rdc_waivers` → Files tab.
 - Violations are identified across runs by what they are (tag + objects), not by the tool's per-run number, nor by the order the tool lists a
   violation's paths in (all of them count, sorted).
 - A waiver names the convergence point (`-filter`), the source and the destination (`-from` / `-to`), or, when the destinations are only paths of
-  a list (`CDC_COHERENCY_MULTI_SYNC`), the tool's message (`-msg`): docs/spec/sanity-flow.md "How a waiver names its violations".
+  a list (`CDC_COHERENCY_MULTI_SYNC`) or the source or destination is a set of bit ranges (`Q{ [0:7][138:137] ,[0:7][135:0] }`, which `-from` /
+  `-to` never match), the tool's message (`-msg`, `{ } [ ]` escaped): docs/spec/sanity-flow.md "How a waiver names its violations".
 - A waiver the tool cannot express (the report names no objects, or only a message with a placeholder Q3TUI cannot fill) becomes a question,
   never an assumption. So does one that would also waive a violation the review did not waive: one waiver per selector, written only when the
   review waived every violation it selects.
