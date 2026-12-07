@@ -111,6 +111,10 @@ class SpecStep(StepDef):
         answers = load_answers(self._paths(engine)[4])
         return sum(q.id not in answers for q in self._questions(engine))
 
+    def questions_file(self, engine) -> Path:
+        """The questions Markdown `write_questions_file` writes (FR-11 R7)."""
+        return self._paths(engine)[3]
+
     def write_questions_file(self, engine) -> Path | None:
         _, spec, _, qmd, answers = self._paths(engine)
         if not qmd.is_file():
