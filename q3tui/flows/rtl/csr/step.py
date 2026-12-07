@@ -28,7 +28,7 @@ from q3tui.flows.rtl.lib.models import CsrMap
 from q3tui.flows.rtl.lib.tools import csr_tools
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.steps.common import Question, assign_question_ids, load_answers, spec_block
+from q3tui.steps.common import Question, assign_question_ids, load_answers, spec_block, used_question_ids
 from q3tui.flows.spec.lib import artifacts
 
 SYSTEM = skill_sections(Path(__file__).parent / "md" / "skill.md")["SYSTEM"]
@@ -170,7 +170,7 @@ class Step(RtlFlowStep):
             m = await self._draft(ctx, snap, old, spec_changed and old is not None)
             answers = load_answers(self._q_paths(engine)[1])
             kept = [q for q in self.questions_list(engine) if q.id in answers]
-            self.save_questions(engine, [*kept, *assign_question_ids(m.questions, kept, "CS", taken=set(answers))])
+            self.save_questions(engine, [*kept, *assign_question_ids(m.questions, kept, "CS", taken=used_question_ids(engine, self, answers))])
             write_json(f["map"], m.model_dump(exclude={"questions"}))
             meta["snapshot"] = snap
             current = m

@@ -83,22 +83,73 @@ def derive_options(question: str, default: str = "") -> list[dict]:
     return out + [dict(o) for o in GENERIC_OPTIONS]
 
 
+def _norm(text: str) -> str:
+    return " ".join((text or "").lower().split())
+
+
+def same_question(a: str, b: str) -> bool:
+    """Whether two question texts are the same question (FR-11 R1): the same text (case and blanks aside), or a rewording — most key words
+    of the shorter one are in the other (`_cover` >= 0.75, the test `drop_settled` uses for repeats)."""
+    return _norm(a) == _norm(b) or _cover(a, b) >= 0.75
+
+
 def assign_question_ids(new: list[Question], previous: list[Question], prefix: str,
                         taken: set[str] = frozenset()) -> list[Question]:
-    """Keep ids of questions that already existed (by id or identical text); number new ones. `taken`: ids used before
-    (answered and gone from the list) — never given again: their answers are still on file."""
+    """Keep the id of a question that already existed: the previous question with its very text, else the id the model gave when the
+    previous question of that id is the same question (`same_question`: a model copies an id from its prompt onto another question,
+    FR-11 R1); number the others. `taken`: every id the step used before (`used_question_ids`: answered, accepted, closed, gone from
+    the list) — never given again, their records are still on file (FR-11 R2)."""
     prev_by_id = {q.id: q for q in previous}
-    prev_by_text = {q.question.strip().lower(): q.id for q in previous}
+    prev_by_text = {_norm(q.question): q.id for q in previous}
     used = {q.id for q in previous} | set(taken)
     counter = max((int(m.group(1)) for i in used if (m := re.search(r"(\d+)$", i))), default=0)
     out = []
     for q in new:
-        qid = q.id if q.id in prev_by_id else prev_by_text.get(q.question.strip().lower(), "")
+        prev = prev_by_id.get(q.id)
+        qid = prev_by_text.get(_norm(q.question)) or (q.id if prev is not None and same_question(q.question, prev.question) else "")
         if not qid or qid in {o.id for o in out}:
             counter += 1
             qid = f"{prefix}{counter}"
         out.append(q.model_copy(update={"id": qid}))
     return out
+
+
+def used_question_ids(engine, step, answers: dict | None = None) -> set[str]:
+    """Every id `step` (a StepDef or its name) has used (FR-11 R2): its questions file, its answers file, and its accepted defaults and
+    closed questions in pipeline.json. A new question is numbered above all of them (`assign_question_ids`' `taken`)."""
+    name = step if isinstance(step, str) else step.name
+    st = engine.by_name.get(name) if isinstance(step, str) else step
+    ids = set(answers or ()) | set(engine.state.accepted_defaults.get(name, {})) | set(engine.state.closed_questions.get(name, {}))
+    fn = getattr(st, "question_list", None)
+    if fn is not None:
+        ids |= {q["id"] for q in fn(engine) if q.get("id")}
+    return ids
+
+
+REUSED_NOTE = "id reused before FR-11: the record on file belongs to an older question"
+
+
+def question_status(qid: str, question: str, answer: str | None, accepted: dict | None,
+                    records: dict | None, compare: bool = True) -> tuple[str, str | None, dict | None]:
+    """(status, answer, reused) of a question from what is on file for its id (FR-11 R3): the step's answers file (`answer`), the accepted
+    defaults and the closed-question records of pipeline.json (each record keeps the text it was given to). A record of another question
+    (`same_question` false: an id given to a new question before FR-11) closes nothing: the question is open, and `reused` is that record.
+    status: open | answered | default; a default you confirmed (`Engine.confirm`) is answered. `compare` False: an id code gives from the
+    question's subject (`StepDef.question_id_is_its_subject`): the record is the id's whatever the wording."""
+    accepted = accepted or {}
+    rec = (records or {}).get(qid)
+    if compare and rec is not None and rec.get("question") and not same_question(rec["question"], question):
+        return "open", None, rec
+    how = (rec or {}).get("how")
+    if how == "confirmed" and qid in accepted:
+        return "answered", accepted[qid], None
+    if answer and how in (None, "answered"):
+        return "answered", answer, None
+    if qid in accepted:
+        return "default", accepted[qid], None
+    if answer:
+        return "answered", answer, None
+    return "open", None, None
 
 
 def settled_block(settled: list[dict]) -> str:
@@ -155,22 +206,31 @@ def save_answer(path: Path, question_id: str, text: str) -> None:
     write_json(path, answers)
 
 
-def render_questions(questions: list[Question], answers: dict[str, str], title: str, accepted: dict[str, str] | None = None) -> str:
+def render_questions(questions: list[Question], answers: dict[str, str], title: str, accepted: dict[str, str] | None = None,
+                     records: dict[str, dict] | None = None, by_subject=None) -> str:
+    """The step's questions Markdown. `records`: the step's closed questions of pipeline.json (`engine.state.closed_questions[step]`):
+    an answer or default given to another text of the same id closes nothing (FR-11 R3). `by_subject`: the step's
+    `question_id_is_its_subject` (ids code gives from the question's subject: no text compared)."""
     accepted = accepted or {}
     lines = [f"# {title}", ""]
-    open_q = [q for q in questions if q.id not in answers and q.id not in accepted]
+    status = {q.id: question_status(q.id, q.question, answers.get(q.id), accepted, records, not (by_subject and by_subject(q.id)))
+              for q in questions}
+    open_q = [q for q in questions if status[q.id][0] == "open"]
     if not open_q:
         lines += ["_No open questions._", ""]
     for q in open_q:
         tag = " **(blocking)**" if q.blocking else ""
         lines += [f"## {q.id}{tag}", "", q.question, ""]
+        if status[q.id][2]:
+            lines += [f"_Note:_ {REUSED_NOTE} ({status[q.id][2].get('question', '')} → {status[q.id][2].get('answer', '')}).", ""]
         if q.default_assumption:
             lines += [f"_Assumed for now:_ {q.default_assumption}", ""]
         if q.options:
             lines += ["_Options:_"] + [f"- {o.label}" + (f" — {o.description}" if o.description else "")
                                         + (f" _(impact: {o.impact})_" if o.impact else "") for o in q.options] + [""]
-    closed = [(q, answers[q.id], "answered") for q in questions if q.id in answers]
-    closed += [(q, accepted[q.id], "default accepted") for q in questions if q.id not in answers and q.id in accepted]
+    confirmed = {q for q, r in (records or {}).items() if r.get("how") == "confirmed"}
+    closed = [(q, status[q.id][1], "confirmed" if q.id in confirmed else "answered") for q in questions if status[q.id][0] == "answered"]
+    closed += [(q, status[q.id][1], "default accepted") for q in questions if status[q.id][0] == "default"]
     if closed:
         lines += ["# Closed", ""]
         lines += [f"- **{q.id}** {q.question} → {a} _({how})_" for q, a, how in closed]
@@ -290,5 +350,6 @@ class StepQuestions:
             return None
         _, answers, q_md = self._q_paths(engine)
         q_md.parent.mkdir(parents=True, exist_ok=True)
-        q_md.write_text(render_questions(qs, load_answers(answers), f"Open questions — {self.title}", engine.state.accepted_defaults.get(self.name, {})))
+        q_md.write_text(render_questions(qs, load_answers(answers), f"Open questions — {self.title}", engine.state.accepted_defaults.get(self.name, {}),
+                                         engine.state.closed_questions.get(self.name, {}), getattr(self, "question_id_is_its_subject", None)))
         return q_md

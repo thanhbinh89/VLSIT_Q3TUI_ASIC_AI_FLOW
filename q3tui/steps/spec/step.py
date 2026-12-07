@@ -8,7 +8,7 @@ from pathlib import Path
 from q3tui.llm.runtime import Stage, StageResult
 from q3tui.pipeline.base import StepContext, StepDef, StepFailed
 from q3tui.core.project import read_json, write_json
-from q3tui.steps.common import Question, assign_question_ids, load_answers, render_questions, save_answer
+from q3tui.steps.common import Question, assign_question_ids, load_answers, render_questions, save_answer, used_question_ids
 from q3tui.steps.spec import diagrams, document, prompts
 from q3tui.core.project import sha256_file
 from q3tui.steps.spec.document import ReviewPatch, SpecDraft, SpecPatch
@@ -117,7 +117,7 @@ class SpecStep(StepDef):
             return None
         title = next((l[2:].strip() for l in spec.read_text().splitlines() if l.startswith("# ")), "spec") if spec.is_file() else "spec"
         qmd.write_text(render_questions(self._questions(engine), load_answers(answers), f"Open questions — {title}",
-                                        engine.state.accepted_defaults.get(self.name, {})))
+                                        engine.state.accepted_defaults.get(self.name, {}), engine.state.closed_questions.get(self.name, {})))
         return qmd
 
     def answer(self, engine, question_id: str, text: str) -> bool:
@@ -288,11 +288,12 @@ class SpecStep(StepDef):
         done = {sid for sid in touched}
         touched_sections = [document.section_out(sid, t, b) for sid, t, b in document.parse_sections(text) if sid in done]
         conflicts += document.tbd_questions(touched_sections, questions + conflicts)
-        taken = set(answers) | set(engine.state.closed_questions.get(self.name, {}))
+        taken = used_question_ids(engine, self, answers)  # (FR-11 R2)
         questions = assign_question_ids(questions + conflicts, previous, "Q-S", taken)
         write_json(qjson, [q.model_dump() for q in questions])
         title = next((l[2:].strip() for l in text.splitlines() if l.startswith("# ")), "spec")
-        qmd.write_text(render_questions(questions, answers, f"Open questions — {title}", engine.state.accepted_defaults.get(self.name, {})))
+        qmd.write_text(render_questions(questions, answers, f"Open questions — {title}", engine.state.accepted_defaults.get(self.name, {}),
+                                        engine.state.closed_questions.get(self.name, {})))
         self._record_meta(engine, template_path, list(new_answers), template)
         from q3tui.steps.spec.sections import record_generated
 
@@ -425,7 +426,7 @@ class SpecStep(StepDef):
         self._warn_diagrams(ctx, [(sec.title, sec.content) for sec in draft.sections], document.render(draft))
 
         draft.questions += document.tbd_questions(draft.sections, draft.questions)
-        taken = set(answers) | set(engine.state.closed_questions.get(self.name, {}))  # answered ids are never given again
+        taken = used_question_ids(engine, self, answers)  # ids used before are never given again (FR-11 R2)
         questions = assign_question_ids(draft.questions, previous, "Q-S", taken)
         questions = [q for q in questions if q.id not in answers]  # answered ones are resolved in the text
         text = document.render(draft)
@@ -433,7 +434,8 @@ class SpecStep(StepDef):
         spec_path.parent.mkdir(parents=True, exist_ok=True)
         spec_path.write_text(text)
         write_json(qjson, [q.model_dump() for q in questions])
-        qmd.write_text(render_questions(questions, answers, f"Open questions — {draft.title}", engine.state.accepted_defaults.get(self.name, {})))
+        qmd.write_text(render_questions(questions, answers, f"Open questions — {draft.title}", engine.state.accepted_defaults.get(self.name, {}),
+                                        engine.state.closed_questions.get(self.name, {})))
         engine.state.top = draft.top_module
         self._record_meta(engine, template_path, list(answers), template)
         from q3tui.steps.spec.sections import record_generated

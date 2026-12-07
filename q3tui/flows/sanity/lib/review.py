@@ -291,6 +291,9 @@ class WaiverStep(SanityStep):
         answers = self.answers(engine)
         return [{**i, "answer": answers.get(i["sig"], i.get("answer", ""))} for i in self.items(engine) if i["action"] in waivers.OPEN_ASKING and not i.get("handed_off")]
 
+    def question_id_is_its_subject(self, qid: str) -> bool:
+        return True  # (the id is the violation's signature: the review may word its question anew)
+
     def question_list(self, engine) -> list[dict]:
         out = []
         for i in self._asking(engine):

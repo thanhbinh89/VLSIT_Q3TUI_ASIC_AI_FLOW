@@ -668,6 +668,8 @@ class Engine:
                     said = self.request_change(op["step"], op["text"])
                 elif op.get("op") == "answer":
                     said = self.answer(op["id"], op["text"])
+                elif op.get("op") == "confirm":
+                    said = self.confirm(op["id"])
                 else:
                     continue
                 self.bus.emit("log", op.get("step"), message=f"{who}: {said}")
@@ -676,9 +678,20 @@ class Engine:
         return len(ops)
 
     def _close_question(self, step: str, q: dict, answer: str, how: str) -> None:
-        self.state.closed_questions.setdefault(step, {})[q["id"]] = {
+        """Record how a question was closed (how: answered | default | confirmed), with its text: an answer closes only the question it was
+        given to (FR-11 R3). A record of another text under the same id (an id reused before FR-11) moves to `earlier` (FR-11 R6)."""
+        from q3tui.steps.common import same_question
+
+        records = self.state.closed_questions.setdefault(step, {})
+        old = records.get(q["id"]) or {}
+        earlier = list(old.get("earlier") or [])
+        owner = self.by_name.get(step)
+        subject = owner is not None and owner.question_id_is_its_subject(q["id"])
+        if old.get("question") and not subject and not same_question(old["question"], q["question"]):
+            earlier.append({k: old[k] for k in ("question", "answer", "how", "at") if k in old})
+        records[q["id"]] = {
             "question": q["question"], "answer": answer, "how": how, "blocking": q.get("blocking", False),
-            "at": datetime.now().isoformat(timespec="seconds"),
+            "at": datetime.now().isoformat(timespec="seconds"), **({"earlier": earlier} if earlier else {}),
         }
 
     def _refresh_questions_file(self, step: StepDef) -> None:
@@ -724,6 +737,50 @@ class Engine:
                 where = f"{target}, then {step.name}," if target else step.name
                 return f"answered {question_id}; {where} will update on the next `run`"
         raise EngineError(f"unknown question '{question_id}'")
+
+    def confirm(self, question_id: str) -> str:
+        """Confirm a question's assumption as its answer (FR-11 R4; `q3tui answer ID --accept-default`, TUI picker "Confirm the
+        assumption"): for an open question, or one closed by its default. The step's output already says it, so nothing is handed to the
+        step the question belongs to and no step runs again: the step's answers file (an input of the step) is not written — the
+        confirmation is kept with the accepted defaults (`closed_questions` how = confirmed) and the question shows as answered. A plain
+        `answer` with the same text still updates the step and the step it belongs to (`answer all` relies on that)."""
+        known = [q for q in self.questions() if q["id"] == question_id]
+        q = next((x for x in known if not x.get("history")), None)
+        if q is None:
+            raise EngineError(f"{question_id} is no longer asked by the latest output: nothing to confirm" if known
+                              else f"unknown question '{question_id}'")
+        other = None if self.read_only else self.owner_run()
+        if other:  # (as `answer`: the run that owns the state takes it before its next step)
+            self._queue_op({"op": "confirm", "step": q["step"], "id": question_id})
+            return (f"confirmation of {question_id} queued; a run of {self.flow.name} is going on in process {other['pid']}: it takes it "
+                    "before its next step")
+        step = self.by_name[q["step"]]
+        if q["status"] == "answered":
+            if q.get("confirmed"):
+                return f"{question_id} is already confirmed: {q['answer']}"
+            raise EngineError(f"{question_id} is answered ({q['answer']}): answer it again to change the answer")
+        if getattr(step, "proposes_only", False):
+            raise EngineError(f"{question_id} is a proposal of {step.name}: accept or reject it with `answer`")
+        accepted_text = (q.get("answer") or "") if q["status"] == "default" else ""
+        text = (q.get("default_assumption") or "").strip() or accepted_text.strip()
+        if not text:
+            raise EngineError(f"{question_id} assumes nothing: answer it (`q3tui answer {question_id} \"...\"`)")
+        if getattr(step, "default_to_apply", lambda q: None)(q):
+            raise EngineError(f"{step.name}'s output does not contain {question_id}'s assumption yet: answer it, or approve "
+                              f"{step.name} to accept the default")
+        self.state.accepted_defaults.setdefault(step.name, {})[question_id] = text
+        auto = (self.state.step_meta.get(step.name) or {}).get("auto_answers")
+        if auto and question_id in auto:
+            auto.remove(question_id)  # (yours now)
+        self._close_question(step.name, q, text, "confirmed")
+        gate = self.state.gates.get(step.name)
+        if gate and gate.for_questions and not any(
+                x["step"] == step.name and x["status"] == "open" and x.get("blocking") for x in self.questions()):
+            self.state.gates.pop(step.name)  # the one-off review is over: the run can go on
+        self._refresh_questions_file(step)
+        self.save()
+        self.bus.emit("log", step.name, message=f"confirmed {question_id} (its assumption is the answer; nothing runs again)")
+        return f"confirmed {question_id}: {text} — recorded as your answer; nothing is handed on, no step runs again"
 
     def answer_all(self) -> str:
         """Answer every open question with its default assumption as a real answer (blocking ones too): the step updates its
@@ -818,31 +875,39 @@ class Engine:
 
     def questions(self) -> list[dict]:
         """Current questions of every step (status open / answered / default) plus closed ones
-        that later runs dropped (history=True)."""
+        that later runs dropped (history=True). An answer or default closes a question only if it was given to that
+        question (FR-11 R3, `steps.common.question_status`): one given to another text of the same id leaves it open, with
+        `reused` (that record). `confirmed`: a default you confirmed (`confirm`); `earlier`: the other texts the id had."""
+        from q3tui.steps.common import derive_options, question_status
+
         out = []
         for step in self.steps:
             fn = getattr(step, "question_list", None)
             seen: set[str] = set()
             accepted = self.state.accepted_defaults.get(step.name, {})
+            records = self.state.closed_questions.get(step.name, {})
             for q in (fn(self) if fn else []):
                 q = dict(q, step=step.name)
                 if not q.get("options"):  # every question has a pick list
-                    from q3tui.steps.common import derive_options
-
                     q["options"] = derive_options(q.get("question", ""), q.get("default_assumption") or "")
                 seen.add(q["id"])
-                if q.get("answer"):
-                    q["status"] = "answered"
-                elif q["id"] in accepted:
-                    q["status"], q["answer"] = "default", accepted[q["id"]]
-                else:
-                    q["status"] = "open"
+                q["status"], q["answer"], reused = question_status(q["id"], q.get("question", ""), q.get("answer"), accepted, records,
+                                                                   compare=not step.question_id_is_its_subject(q["id"]))
+                rec = records.get(q["id"]) or {}
+                if reused is not None:
+                    q["reused"] = {k: reused[k] for k in ("question", "answer", "how", "at") if k in reused}
+                elif q["status"] == "answered" and rec.get("how") == "confirmed":
+                    q["confirmed"] = True
+                if rec.get("earlier") or reused is not None:
+                    q["earlier"] = list(rec.get("earlier") or []) + ([q["reused"]] if reused is not None else [])
                 out.append(q)
-            for qid, h in self.state.closed_questions.get(step.name, {}).items():
+            for qid, h in records.items():
                 if qid not in seen:
                     out.append({"id": qid, "step": step.name, "question": h["question"], "answer": h["answer"],
                                 "blocking": h.get("blocking", False), "default_assumption": "",
-                                "status": "default" if h["how"] == "default" else "answered", "history": True, "closed_at": h["at"]})
+                                "status": "default" if h["how"] == "default" else "answered", "history": True, "closed_at": h["at"],
+                                **({"confirmed": True} if h["how"] == "confirmed" else {}),
+                                **({"earlier": list(h["earlier"])} if h.get("earlier") else {})})
         return out
 
     def settled_questions(self, name: str) -> list[dict]:

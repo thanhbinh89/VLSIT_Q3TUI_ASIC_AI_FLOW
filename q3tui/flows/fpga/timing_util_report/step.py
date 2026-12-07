@@ -19,7 +19,7 @@ from q3tui.flows.fpga.lib import sdc as sdcmod
 from q3tui.flows.fpga.lib import oss, quartus, templates, vivado
 from q3tui.flows import skill_sections
 from q3tui.flows.fpga.lib.base import PPA_JSON, SYNTH_JSON, FpgaStep
-from q3tui.steps.common import Question, StepQuestions, assign_question_ids, load_answers
+from q3tui.steps.common import Question, StepQuestions, assign_question_ids, load_answers, used_question_ids
 
 JUDGE = skill_sections(Path(__file__).parent / "md" / "skill.md")["JUDGE"]
 
@@ -188,5 +188,5 @@ class Step(StepQuestions, FpgaStep):
             asks.append(Question(id="", blocking=True, kind="design_choice",
                                  question=f"The synthesis result is not the design: {j.summary} {causes} {j.question or 'How should it be settled?'}".strip(),
                                  default_assumption=j.options[0].label if j.options else "", options=j.options[:4]))
-        self.save_questions(engine, [*kept, *assign_question_ids(asks, kept, "PPA", taken=set(answers))])
+        self.save_questions(engine, [*kept, *assign_question_ids(asks, kept, "PPA", taken=used_question_ids(engine, self, answers))])
         self.write_questions_file(engine)

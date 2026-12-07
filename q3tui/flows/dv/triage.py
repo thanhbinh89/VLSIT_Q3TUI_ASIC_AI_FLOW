@@ -43,7 +43,7 @@ from q3tui.flows.rtl.lib import children, skills as skillmod
 from q3tui.flows.rtl.lib.models import Verdict
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.steps.common import Question, assign_question_ids, load_answers, scoped, spec_block
+from q3tui.steps.common import Question, assign_question_ids, load_answers, scoped, spec_block, used_question_ids
 
 TRIAGE = skill_sections(Path(__file__).parent / "md" / "triage.md")["TRIAGE"]
 TRIAGE_JSON = "dv_triage.json"
@@ -296,7 +296,7 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     asks += [vs[0].question("Test", [v.id for v in vs]) for vs in by_decision.values()]
     answers = load_answers(step._q_paths(engine)[1])
     kept = [q for q in step.questions_list(engine) if q.id in answers]
-    saved = [*kept, *assign_question_ids(asks, kept, "SIM", taken=set(answers))]
+    saved = [*kept, *assign_question_ids(asks, kept, "SIM", taken=used_question_ids(engine, step, answers))]
     step.save_questions(engine, saved)
     write_json(lay.schemas / TRIAGE_JSON, report)
     if to_tb or to_prep:
@@ -324,7 +324,7 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     meta = engine.state.step_meta.setdefault(step.name, {})  # (the hand-over reloaded the state: this step's meta is a new object)
     if refused:  # questions after the triage's own (saved before the hand-over); this round's history entries of those fixes go
         meta["history"] = [h for h in meta.get("history", []) if not (h["key"] in gone and h.get("round") == rounds + 1 and h.get("rtl") == now_rtl)]
-        more = [q for q in assign_question_ids([vs[0].question("Test", [v.id for v in vs]) for vs in refused.values()], saved, "SIM", taken=set(answers))
+        more = [q for q in assign_question_ids([vs[0].question("Test", [v.id for v in vs]) for vs in refused.values()], saved, "SIM", taken=used_question_ids(engine, step, answers))
                 if q.id not in {s.id for s in saved}]  # (one asked already in the same words is that question)
         step.save_questions(engine, [*saved, *more])
         asks += more

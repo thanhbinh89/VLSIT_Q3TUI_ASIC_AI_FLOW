@@ -184,7 +184,7 @@ def require_approved(structured: dict, config: dict) -> None:
 def _write_questions(step, ctx, questions: list) -> None:
     """The intent's questions in the step's question files (answered ones stay; same file format as the plain-SV step)."""
     from q3tui.core.project import read_json, write_json
-    from q3tui.steps.common import Question, assign_question_ids, load_answers, render_questions
+    from q3tui.steps.common import Question, assign_question_ids, load_answers, render_questions, used_question_ids
 
     engine = ctx.engine
     q_json, answers_path, q_md = step._q_paths(engine)
@@ -193,13 +193,14 @@ def _write_questions(step, ctx, questions: list) -> None:
     kept = [q for q in prev if q.id in answers]  # answered questions stay on file
     fresh = [q for q in questions if q.question.strip().lower() not in {k.question.strip().lower() for k in kept}]
     stable = [q for q in fresh if q.id.startswith("Q-TB-OI-")]  # open issues: the ID comes from the permanent issue ID
-    ided = stable + assign_question_ids([q for q in fresh if q not in stable], prev, "Q-TB-", taken={q.id for q in kept} | {q.id for q in stable})
+    ided = stable + assign_question_ids([q for q in fresh if q not in stable], prev, "Q-TB-", taken={q.id for q in kept} | {q.id for q in stable} | used_question_ids(engine, step, answers))
     entries = [q.model_dump() for q in [*kept, *ided]]
     q_json.parent.mkdir(parents=True, exist_ok=True)
     write_json(q_json, entries)
     qs = [Question.model_validate(q) for q in entries]
     if qs:
-        q_md.write_text(render_questions(qs, answers, f"Open questions — {step.title}", engine.state.accepted_defaults.get(step.name, {})))
+        q_md.write_text(render_questions(qs, answers, f"Open questions — {step.title}", engine.state.accepted_defaults.get(step.name, {}),
+                                         engine.state.closed_questions.get(step.name, {}), step.question_id_is_its_subject))
     open_q = [q for q in qs if q.id not in answers]
     ctx.emit("questions", count=len(open_q), blocking=sum(q.blocking for q in open_q))
 

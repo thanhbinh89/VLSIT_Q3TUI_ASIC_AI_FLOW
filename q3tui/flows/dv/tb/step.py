@@ -29,6 +29,9 @@ class TbStep(VlsitStep):
     deps = ("testplan",)
     tool_roles = ("sim", "sim_uvm")  # sim: the plain testbench's compile; sim_uvm: the UVM one's (against the interface shell and with the RTL; without it the compile is NOT_RUN)
 
+    def question_id_is_its_subject(self, qid: str) -> bool:
+        return qid.startswith("Q-TB-OI-")  # (the UVM testbench's open issues: the id is the issue's permanent id)
+
     # -- the testbench kind: the plain one is the helper in flows/dv/plain/ (a StepDef of its own, the same step name) --------------------
 
     def _plain(self):

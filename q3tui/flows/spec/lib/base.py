@@ -104,7 +104,8 @@ class VlsitStep(StepDef):
         _, answers, q_md = self._q_paths(engine)
         q_md.parent.mkdir(parents=True, exist_ok=True)
         q_md.write_text(render_questions(qs, load_answers(answers), f"Open questions — {self.title}",
-                                         engine.state.accepted_defaults.get(self.name, {})))
+                                         engine.state.accepted_defaults.get(self.name, {}), engine.state.closed_questions.get(self.name, {}),
+                                         self.question_id_is_its_subject))
         return q_md
 
     def reset_files(self, engine) -> list[Path]:

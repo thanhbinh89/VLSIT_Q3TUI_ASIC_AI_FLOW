@@ -24,7 +24,7 @@ from q3tui.flows.rtl.lib.models import SmokePlan, SmokeTriage, Verdict
 from q3tui.flows.rtl.lib.tools import smoke_tools
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.steps.common import Question, assign_question_ids, load_answers, scoped, spec_block
+from q3tui.steps.common import Question, assign_question_ids, load_answers, scoped, spec_block, used_question_ids
 from q3tui.flows.spec.lib import artifacts
 
 _SECTIONS = skill_sections(Path(__file__).parent / "md" / "skill.md")
@@ -154,7 +154,7 @@ class Step(RtlFlowStep):
         if ctx.regenerate or not f["tb"].is_file() or meta.get("snapshot") != snap or ctx.feedback:
             plan = await self._write_tb(ctx, snap, None if ctx.regenerate else meta.get("snapshot"), list(ctx.feedback))
             meta["snapshot"], wrote = snap, True
-            questions += assign_question_ids(plan.questions, questions, "SM", taken=set(answers))
+            questions += assign_question_ids(plan.questions, questions, "SM", taken=used_question_ids(engine, self, answers))
         self.save_questions(engine, questions)
         ts, work = self.tools(engine), self.workdir(engine)
         rtl = self.design_files(engine)
@@ -248,7 +248,7 @@ class Step(RtlFlowStep):
         asks += [vs[0].question("Smoke test", [v.id for v in vs]) for vs in by_decision.values()]
         answers = load_answers(self._q_paths(engine)[1])
         kept = [q for q in self.questions_list(engine) if q.id in answers]
-        self.save_questions(engine, [*kept, *assign_question_ids(asks, kept, "SM", taken=set(answers))])
+        self.save_questions(engine, [*kept, *assign_question_ids(asks, kept, "SM", taken=used_question_ids(engine, self, answers))])
         write_json(f["report"], report)
         if dispatched:
             meta["loop"], meta["rounds"] = True, rounds + 1

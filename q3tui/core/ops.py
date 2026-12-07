@@ -496,6 +496,10 @@ class Ops:
         """Answer a question (the step, and the step it is handed to, update on the next run)."""
         return self.engine.answer(question_id, text)
 
+    def confirm_question(self, question_id: str) -> str:
+        """Confirm a question's assumption as its answer: answered, nothing handed on, no step runs again (FR-11 R4)."""
+        return self.engine.confirm(question_id)
+
     def answer_all(self) -> str:
         """Answer every open question with its default assumption."""
         return self._log(None, self.engine.answer_all())
