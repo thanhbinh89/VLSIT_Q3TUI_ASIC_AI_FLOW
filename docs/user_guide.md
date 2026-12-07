@@ -424,6 +424,7 @@ version, and in this flow the two are never the same action.
 | Approve a gate, or every gate waiting | `A` (Shift+a) | `/approve <step>|all [--force]` |
 | Queue a change request for a step | — | `/change <step> <text>` |
 | Answer a question | — | `/answer <id> <text>` / `/answer all` |
+| Confirm a question's assumption (nothing runs again) | picker: "Confirm the assumption" | `/answer <id> --accept-default` |
 | Open Questions tab | `o` | — |
 | Set a gate's mode | `g` | `/gate <step> <mode> [--session]` |
 | List every gate | — | `/gates` |
@@ -551,7 +552,7 @@ are recognised only to keep them out of the RTL; they are not taken yet. Nothing
 | `init [--template]` | Start a project here: `spec/intent.md` skeleton. |
 | `run [from] [to]` | Run every pending or stale step, stopping at review gates. |
 | `status` / `questions` | Step states, gates and open questions. |
-| `answer`, `approve`, `change`, `gate` | The same actions as in the TUI ([§7](#7-commands-and-keys)). |
+| `answer`, `approve`, `change`, `gate` | The same actions as in the TUI ([§7](#7-commands-and-keys)). `answer ID --accept-default` confirms what the step assumed: the question is answered and nothing runs again. |
 | `reset STEP` | Clear a step's generated outputs (shows the plan, backs up first). |
 | `flow list` / `flow check` | The available flows / check one. |
 | `auto` | Full unattended run of the flow chain ([§11](#11-unattended-runs-and-the-fix-loop)). |
