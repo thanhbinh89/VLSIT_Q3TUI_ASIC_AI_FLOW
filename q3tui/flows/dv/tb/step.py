@@ -79,6 +79,12 @@ class TbStep(VlsitStep):
     def reset_files(self, engine) -> list[Path]:
         return [*self.outputs(engine), *super().reset_files(engine)]
 
+    def write_questions_file(self, engine) -> Path | None:
+        """The questions Markdown as the testbench kind writes it when it runs (the plain one under its own title: FR-11 R7)."""
+        if (plain := self._plain()) is not None:
+            return plain.write_questions_file(engine)
+        return super().write_questions_file(engine)
+
     def on_approve(self, engine) -> None:
         if (plain := self._plain()) is not None:
             plain.on_approve(engine)  # (gate 4 is recorded in selected_testplan.json)

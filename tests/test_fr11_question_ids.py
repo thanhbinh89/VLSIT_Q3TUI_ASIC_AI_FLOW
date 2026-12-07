@@ -3,6 +3,7 @@ only the question it was given to; confirming an assumption makes no step run ag
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from types import SimpleNamespace
 
@@ -392,11 +393,28 @@ def test_t1_t2_rtl_generator(tmp_path, monkeypatch):
     assert [q["id"] for q in e.by_name["rtl"].question_list(e)] == ["Q-R3"] and qmap(e, "rtl")["Q-R3"]["status"] == "open"
 
 
-def _dv_engine(tmp_path, monkeypatch):
+def _dv_engine(tmp_path, monkeypatch, asks: dict | None = None):
+    """The dv flow of tests/test_dv_plain.py (rtl, testplan, tb with the plain testbench, simulate) on fake stages and tools; `asks`: {test case
+    stage: [TbQuestion]}, the questions that stage raises (once)."""
+    from q3tui.flows.dv.plain.plan import TbUnitResult
     from tests import test_dv_plain as dp
 
     fake = FakeLLM()
-    monkeypatch.setattr(runtime, "run_stage", fake)
+    fake.vlsit_modules = {k: dict(v) for k, v in dp.MODULES.items()}
+    fake.vlsit_bad, fake.vlsit_always_bad, fake.vlsit_questions, fake.vlsit_tc_bad, fake.vlsit_tc_always_bad = {}, {}, {}, {}, {}
+    fake.vlsit_plan_calls = fake.vlsit_tb_plan_calls = fake.vlsit_triage_calls = fake.vlsit_top_bad = 0
+    fake.vlsit_triage_verdicts = None
+    fake.vlsit_tb_plans = [[{"tc_id": "TC-001", "name": "a_reg", "description": "a", "req_ids": ["REQ-001", "REQ-003"]},
+                            {"tc_id": "TC-002", "name": "b_reg", "description": "b", "req_ids": ["REQ-002"]}]]
+    asks = dict(asks or {})
+
+    async def run_stage(stage, cfg, emit):
+        res = await fake(stage, cfg, emit)
+        if stage.name in asks and isinstance(res.output, TbUnitResult):
+            res = dataclasses.replace(res, output=res.output.model_copy(update={"questions": asks.pop(stage.name)}))
+        return res
+
+    monkeypatch.setattr(runtime, "run_stage", run_stage)
     tools = tmp_path / "faketools"
     tools.mkdir()
     for name, text in (("lint.py", dp.LINT), ("sim.py", dp.SIM), ("synth.py", dp.SYNTH), ("run.py", dp.RUN)):
@@ -445,6 +463,65 @@ def test_t1_tb(tmp_path, monkeypatch):
     qs = qmap(e, "tb")
     assert qs["Q-TB2"]["question"] == new and qs["Q-TB2"]["status"] == "open" and qs["Q-TB1"]["history"]
     assert json.loads(paths[0].read_text())[0]["id"] == "Q-TB2"
+
+
+def test_t4_r8_confirming_a_tb_question_of_the_plain_testbench_leaves_simulate_as_it_was(tmp_path, monkeypatch):
+    """FR-11 R7 / R8 (FX1B §10, ddrc_mnt Q-TB19): the plain testbench's `simulate` takes every output of `tb`, schemas/questions/tb.md among
+    them. Confirming a `tb` question rewrites that file outside a run: every step keeps its status and its inputs hash, recorded and computed;
+    the file is written as `tb` writes it when it runs (its title)."""
+    from q3tui.flows.dv.plain.plan import TbQuestion
+    from tests.test_dv_plain import run_step, run_tb
+
+    new = REUSED["Q-TB19"][1]
+    e = _dv_engine(tmp_path, monkeypatch, {"tb_g1": [
+        TbQuestion(id="Q-TB1", question=new, blocking=False, default_assumption="calibrated rise - 1", tc_ids=["TC-001"]),
+        TbQuestion(id="Q-TB2", question="Does TC-002 check b one cycle after i_b or two?", blocking=False, default_assumption="one cycle", tc_ids=["TC-002"])]})
+    run_step(e, "rtl")
+    run_tb(e)
+    run_step(e, "simulate")
+    tb, sim = e.by_name["tb"], e.by_name["simulate"]
+    md = tmp_path / "schemas" / "questions" / "tb.md"
+    title = "# Open questions — Testbench (plain SystemVerilog)\n"
+    assert md in sim.inputs(e) and md.read_text().startswith(title)
+    assert [(q["id"], q["status"]) for q in e.questions() if q["step"] == "tb"] == [("Q-TB1", "open"), ("Q-TB2", "open")]
+
+    def snapshot(eng):
+        return {s.name: (eng.evaluate(s).status, eng.state.steps[s.name].inputs_hash, eng.inputs_hash(s)) for s in eng.steps}
+
+    before = snapshot(e)
+    assert before["simulate"][0] == "done" and before["tb"][0] == "done"
+    assert "no step runs again" in e.confirm("Q-TB1")
+    text = md.read_text()
+    assert text.startswith(title) and f"**Q-TB1** {new} → calibrated rise - 1 _(confirmed)_" in text  # (the writer of the plain testbench)
+    assert snapshot(Engine(Project.open(tmp_path))) == before
+    # from the CLI too
+    assert "confirmed Q-TB2" in cli(e, "answer", "Q-TB2", "--accept-default")
+    e = Engine(Project.open(tmp_path))
+    assert snapshot(e) == before and e.evaluate(tb).edited == [] and not e.state.feedback.get("tb")
+    text_now = md.read_text()
+    # tb runs again with nothing changed: it writes the same file, simulate is still up to date
+    run_step(e, "tb")
+    assert md.read_text() == text_now and e.evaluate(sim).status == "done"
+    # an edit of the file by anyone else is a change, as before: simulate is out of date until the file is back
+    md.write_text(md.read_text() + "a note\n")
+    assert e.evaluate(sim).status == "stale"
+    md.write_text(md.read_text()[:-len("a note\n")])
+    assert e.evaluate(sim).status == "done"
+    run_step(e, "simulate")  # (it reads the file as it is now)
+    assert "inputs_seen" not in e.state.step_meta.get("simulate", {}) and e.evaluate(sim).status == "done"
+
+
+def test_r7_the_uvm_testbench_writes_its_questions_file_as_it_runs_and_simulate_does_not_take_it(tmp_path, monkeypatch):
+    from q3tui.flows.dv import uvm
+
+    e = _dv_engine(tmp_path, monkeypatch)
+    tb, sim = e.by_name["tb"], e.by_name["simulate"]
+    tb.options["testbench"] = "uvm"
+    assert uvm.testbench_kind(uvm.tb_options(e)) == "uvm"
+    tb.save_questions(e, [Q("Which agent of the VIP drives the AXI port?", "Q-TB-1")])
+    md = tb.write_questions_file(e)
+    assert md == tb.questions_file(e) and md.read_text().startswith(f"# Open questions — {tb.title}\n")  # (the title uvm._write_questions gives)
+    assert md not in sim.inputs(e)
 
 
 def test_an_id_code_gives_from_the_subject_keeps_its_record_whatever_the_wording(eng, monkeypatch):

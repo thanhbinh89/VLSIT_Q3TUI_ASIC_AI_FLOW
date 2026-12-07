@@ -236,6 +236,8 @@ Every step that can ask questions writes the conventional default into its outpu
   (accept or reject it), a question with no assumption, and one whose default the output
   does not contain yet (`StepDef.default_to_apply`). An answer typed with the same text is
   still a real answer: the steps update with it (`answer all` relies on that) (FR-11 R4).
+  The questions Markdown it rewrites leaves every step as it was, a step that takes that
+  file included ("Question ids and records", FR-11 R7).
 - **Steps without a review gate**: their non-blocking questions are closed as *default
   accepted* when the run passes the step (nothing stays open forever). A blocking question
   stops the run with a **one-off review** (the gate dialog, `GateRecord.for_questions`):
@@ -288,6 +290,18 @@ given to (FR-11).
 - **Every text an id had** (`q3tui questions --all`; `Engine.questions` `earlier`): when an
   id is closed for a text other than its record's, the older record moves to the record's
   `earlier` list (text, answer, how, when).
+- **The questions Markdown rewritten outside a run** (an answer, a confirmation, accepted
+  defaults: `Engine._refresh_questions_file`): written by the step's own writer, as the step
+  writes it when it runs (the `tb` step: the testbench kind's, so the plain testbench's file
+  keeps its title "Testbench (plain SystemVerilog)"). That rewrite is nobody's change: the
+  step's recorded output hash follows the file, and a step that takes the file as an input
+  and was up to date with it stays up to date with its recorded inputs hash unchanged (the
+  plain testbench's `simulate` takes every output of `tb`, `schemas/questions/tb.md`
+  among them). The engine remembers, for that step, the version it saw and the version
+  written (`step_meta[step]["inputs_seen"]`, `Engine._as_seen`) and counts the file as
+  seen while it is the version written; a run of the owner step that writes the same file
+  leaves it so, and the step's own next run forgets it. Any other change of the file (an
+  edit, a run that writes other questions) makes the step out of date as before (FR-11 R7).
 
 ## Questions go to the step they belong to
 

@@ -106,6 +106,9 @@ def merge_states(disk: dict, mine: dict, base: dict) -> dict:
 
 _NONE = object()
 
+# step_meta key: input file -> [the hash the step saw, the hash Q3TUI rewrote it to outside a run] (`_refresh_questions_file`, FR-11 R7)
+SEEN = "inputs_seen"
+
 Outcome = Literal["complete", "gate", "failed", "unavailable", "blocked", "cancelled", "restart"]
 
 
@@ -357,7 +360,7 @@ class Engine:
 
     def inputs_hash(self, step: StepDef, files: dict[str, str] | None = None) -> str:
         data = {
-            "files": self._hash_files(step.inputs(self)) if files is None else files,
+            "files": self._as_seen(step.name, self._hash_files(step.inputs(self))) if files is None else files,
             "missing": sorted(self._key(f) for f in step.inputs(self) if not f.is_file()),
             "feedback": self.state.feedback.get(step.name, []),
         }
@@ -695,12 +698,60 @@ class Engine:
         }
 
     def _refresh_questions_file(self, step: StepDef) -> None:
-        """Rewrite the step's questions Markdown and keep its recorded hash in sync (not a user edit)."""
+        """Rewrite the step's questions Markdown outside a run of it (an answer, a confirmation, accepted defaults). That is nobody's change:
+        the step's recorded output hash follows the file (not a user edit), and a step that takes the file as an input and was up to date
+        with it stays so, its recorded inputs hash unchanged: it keeps counting the version it saw while the file is the one written here
+        (`SEEN`, `_as_seen`; FR-11 R7: the plain testbench's `simulate` takes all of `tb`'s outputs, so confirming a `tb` question made it stale).
+        A run of the step that writes the same file leaves it so; anything else that changes the file makes the step stale as before."""
         writer = getattr(step, "write_questions_file", None)
-        path = writer(self) if writer else None
+        if writer is None:
+            return
+        where = getattr(step, "questions_file", None)
+        takers = self._up_to_date_takers(where(self)) if where else []
+        path = writer(self)
         rec = self.state.steps.get(step.name)
         if path and rec and self.project.rel(path) in rec.outputs:
             rec.outputs[self.project.rel(path)] = sha256_file(path)
+        if not (path and path.is_file()):
+            return
+        key, now = self._key(path), sha256_file(path)
+        for name, saw in takers:
+            meta = self.state.step_meta.setdefault(name, {})
+            seen = meta.setdefault(SEEN, {})
+            if now == saw:
+                seen.pop(key, None)
+            else:
+                seen[key] = [saw, now]
+            if not seen:
+                meta.pop(SEEN)
+
+    def _up_to_date_takers(self, path: Path | None) -> list[tuple[str, str]]:
+        """(step, the hash of `path` it counts) for every step that takes `path` as an input and is up to date (with the change requests
+        queued for it or without them: a request is not a changed input)."""
+        if path is None or not path.is_file():
+            return []
+        key, target = self._key(path), path.resolve()
+        out: list[tuple[str, str]] = []
+        for st in self.steps:
+            rec = self.state.steps.get(st.name)
+            if rec is None or rec.status != "done" or self.is_running(st.name):
+                continue
+            ins = st.inputs(self)
+            if target not in {f.resolve() for f in ins}:
+                continue
+            files = self._as_seen(st.name, self._hash_files(ins))
+            queued = self.state.feedback.get(st.name, [])
+            if rec.inputs_hash == self.inputs_hash(st, files) or (queued and rec.inputs_hash == self._inputs_hash_without_feedback(st, queued, files)):
+                out.append((st.name, files[key]))
+        return out
+
+    def _as_seen(self, name: str, files: dict[str, str]) -> dict[str, str]:
+        """A step's input file hashes, each file Q3TUI rewrote outside a run since the step ran (`_refresh_questions_file`) counted as the
+        version the step saw, as long as it is the version written then."""
+        seen = (self.state.step_meta.get(name) or {}).get(SEEN)
+        if not seen:
+            return files
+        return {k: seen[k][0] if k in seen and v == seen[k][1] else v for k, v in files.items()}
 
     def answer(self, question_id: str, text: str) -> str:
         current = {q["id"]: q for q in self.questions()}
@@ -1306,6 +1357,7 @@ class Engine:
         # change requests that arrived DURING the run are not in its result yet: it stays stale for them
         arrived = list(self.state.feedback.get(step.name, []))
         rec.inputs_hash = self._inputs_hash_without_feedback(step, arrived, files) if arrived else self.inputs_hash(step, files)
+        self.state.step_meta.get(step.name, {}).pop(SEEN, None)  # (it read the files as they are now)
         rec.finished = datetime.now().isoformat(timespec="seconds")
         rec.cost_usd += ctx.cost_usd  # (what the step cost in all its runs since the last cost reset)
         self.state.total_cost_usd += ctx.cost_usd
@@ -1391,6 +1443,7 @@ class Engine:
         rec = self.state.step(step.name)
         rec.status, rec.origin = "done", "user"
         rec.outputs = self._hash_files(step.outputs(self))
+        self.state.step_meta.get(step.name, {}).pop(SEEN, None)
         rec.inputs_hash = self.inputs_hash(step)
         rec.finished = datetime.now().isoformat(timespec="seconds")
         self.save()

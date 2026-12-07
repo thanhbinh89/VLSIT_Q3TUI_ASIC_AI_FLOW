@@ -10,6 +10,10 @@
   text of an id. New: `q3tui answer ID --accept-default` (TUI picker "Confirm the assumption", `/answer ID --accept-default`,
   assistant `confirm_question`) confirms a question's assumption as its answer without handing it on: no step runs again.
   docs/spec/pipeline.md "Question ids and records", "Questions and approval".
+- Questions Markdown rewritten outside a run (FR-11 R7): a confirmation (or an answer, accepted defaults) rewrites the step's
+  questions file with the step's own writer (the plain testbench's `tb.md` keeps its title), and a step that takes that file as
+  an input and was up to date stays so with its inputs hash unchanged: confirming a `tb` question of the plain testbench no
+  longer makes `simulate` out of date. docs/spec/pipeline.md "Question ids and records".
 
 ## 0.1.0 — 2026-10 (Beta)
 

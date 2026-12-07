@@ -97,6 +97,10 @@ class VlsitStep(StepDef):
         save_answer(self._q_paths(engine)[1], question_id, text)
         return True
 
+    def questions_file(self, engine) -> Path:
+        """The questions Markdown `write_questions_file` writes (FR-11 R7)."""
+        return self._q_paths(engine)[2]
+
     def write_questions_file(self, engine) -> Path | None:
         qs = self.questions_list(engine)
         if not qs:
