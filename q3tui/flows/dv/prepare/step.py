@@ -23,7 +23,7 @@ from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.spec.lib.base import VlsitStep
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.steps.common import assign_question_ids, load_answers, split_feedback
+from q3tui.steps.common import assign_question_ids, load_answers, split_feedback, used_question_ids
 
 SYSTEM = skill_sections(Path(__file__).parent / "md" / "skill.md")["SYSTEM"]
 MANIFEST = "sw_manifest.json"
@@ -209,7 +209,7 @@ class PrepareStep(VlsitStep):
                               "problems": why_not if not can_build else [], "tests": rows, "summary": out.summary})
         kept = [q for q in self.questions_list(engine) if q.id in answers]
         asks = [q for q in out.questions if q.question.strip()]
-        self.save_questions(engine, [*kept, *assign_question_ids(asks, kept, "PRE", taken=set(answers))])
+        self.save_questions(engine, [*kept, *assign_question_ids(asks, kept, "PRE", taken=used_question_ids(engine, self, answers))])
         self.write_questions_file(engine)
         meta["inputs"] = snap
         after = {project.rel(f): sha256_file(f) for f in _sw_files(sw)}

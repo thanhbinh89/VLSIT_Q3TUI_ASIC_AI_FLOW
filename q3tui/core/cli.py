@@ -393,7 +393,8 @@ def status(c: Ctx) -> None:
         who = f"the run going on in process {other['pid']}" if other else "the next run"
         console.print(f"\n[yellow]{len(queued)} change(s) / answer(s) queued for {who}:[/yellow]")
         for op in queued:
-            what = f"change {op.get('step')}: {op.get('text', '')}" if op.get("op") == "change" else f"answer {op.get('id')}: {op.get('text', '')}"
+            what = (f"change {op.get('step')}: {op.get('text', '')}" if op.get("op") == "change"
+                    else f"confirm {op.get('id')}'s assumption" if op.get("op") == "confirm" else f"answer {op.get('id')}: {op.get('text', '')}")
             console.print("  " + escape(_one_line(what)), highlight=False)
 
 
@@ -555,11 +556,21 @@ def change(c: Ctx, step: str, message: str) -> None:
 @main.command()
 @click.argument("question_id", required=False)
 @click.argument("text", required=False)
+@click.option("--accept-default", "--confirm", "confirm", is_flag=True,
+              help="Confirm the question's assumption as its answer (open, or closed by its default): the output already says it, so no "
+                   "step runs again and nothing is handed on (FR-11).")
 @pass_ctx
-def answer(c: Ctx, question_id: str | None, text: str | None) -> None:
-    """Answer an open question (interactive when no arguments); `answer all` takes every open question's default."""
+def answer(c: Ctx, question_id: str | None, text: str | None, confirm: bool) -> None:
+    """Answer an open question (interactive when no arguments); `answer all` takes every open question's default.
+
+    An answer updates the step (and the step the question belongs to) on the next run. `answer ID --accept-default` confirms what the
+    step assumed instead: answered, nothing runs again."""
     engine = c.engine()
-    if question_id == "all" and not text:
+    if confirm:
+        if not question_id or question_id == "all" or text:
+            raise click.UsageError("--accept-default takes one QUESTION_ID and no TEXT")
+        console.print(escape(engine.confirm(question_id)))
+    elif question_id == "all" and not text:
         console.print(_owner(engine, "`answer all`").answer_all())
     elif question_id and text:
         console.print(engine.answer(question_id, text))
@@ -570,22 +581,38 @@ def answer(c: Ctx, question_id: str | None, text: str | None) -> None:
 
 
 @main.command()
-@click.option("--all", "show_all", is_flag=True, help="Include answered questions.")
+@click.option("--all", "show_all", is_flag=True, help="Include answered questions, and every earlier text of an id with how it was closed.")
 @pass_ctx
 def questions(c: Ctx, show_all: bool) -> None:
     """List open questions from all steps."""
+    from q3tui.steps.common import REUSED_NOTE
+
     qs = [q for q in c.engine().questions() if show_all or q["status"] == "open"]
     if not qs:
         console.print("[dim]no open questions[/dim]")
     for q in qs:
         flag = " [red](blocking)[/red]" if q["blocking"] else ""
-        console.print(f"[bold]{q['id']}[/bold] [dim]{q['step']}[/dim]{flag} {q['question']}")
+        console.print(f"[bold]{q['id']}[/bold] [dim]{q['step']}[/dim]{flag} {escape(q['question'])}", highlight=False)
+        if q.get("reused"):  # (FR-11 R5)
+            r = q["reused"]
+            console.print(f"    [yellow]{REUSED_NOTE}: {escape(_one_line(r.get('question', '')))} → {escape(_one_line(r.get('answer', '')))} "
+                          f"({_HOW.get(r.get('how'), r.get('how'))})[/yellow]", highlight=False)
         if q["status"] == "default":
-            console.print(f"    [cyan]→ default accepted: {q['answer']}[/cyan]")
+            console.print(f"    [cyan]→ default accepted: {escape(q['answer'])}[/cyan]", highlight=False)
         elif q.get("answer"):
-            console.print(f"    [green]→ {q['answer']}[/green]")
+            console.print(f"    [green]→ {escape(q['answer'])}{' (confirmed assumption)' if q.get('confirmed') else ''}[/green]", highlight=False)
         elif q.get("default_assumption"):
-            console.print(f"    [dim]assumed: {q['default_assumption']}[/dim]")
+            console.print(f"    [dim]assumed: {escape(q['default_assumption'])}[/dim]", highlight=False)
+        if show_all:  # (FR-11 R6: every text the id had, and how each was closed)
+            for e in q.get("earlier") or []:
+                if e is q.get("reused") or e == q.get("reused"):
+                    continue
+                console.print(f"    [dim]earlier text of {q['id']}: {escape(_one_line(e.get('question', '')))} → "
+                              f"{escape(_one_line(e.get('answer', '')))} ({_HOW.get(e.get('how'), e.get('how'))}, "
+                              f"{str(e.get('at', '')).replace('T', ' ')})[/dim]", highlight=False)
+
+
+_HOW = {"default": "default accepted", "answered": "answered", "confirmed": "confirmed assumption"}
 
 
 @main.command()

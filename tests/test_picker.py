@@ -4,7 +4,7 @@ import pytest
 
 from q3tui.llm import runtime
 from q3tui.core.project import Project
-from q3tui.tui.app import Q3TUIApp
+from q3tui.tui.app import CONFIRM, Q3TUIApp
 from q3tui.tui.picker import Choice, ChoiceResult, ChoiceScreen, choices_from
 from q3tui.tui.screens import ConfirmScreen, GateScreen, ResetScreen, SettingsScreen, TextPromptScreen
 from tests.fakes import FakeLLM, use_test_flow
@@ -96,7 +96,7 @@ async def test_question_picker_options_and_default(app, llm):
              "options": [{"label": "8", "description": "tiny"}, {"label": "32", "description": "big"}], "status": "open"}
         screen = app.question_picker(q)
         assert "blocking" in screen.title_text
-        assert [c.value for c in screen.choices] == ["16", "8", "32"]       # the assumed answer first, recommended
+        assert [c.value for c in screen.choices] == ["16", "8", "32", CONFIRM]  # the assumed answer first, recommended; then confirm it (FR-11)
         assert screen.choices[0].recommended
         got = _open(app, screen)
         await pilot.pause()
@@ -126,6 +126,24 @@ async def test_enter_on_a_question_answers_through_the_picker(app, llm):
         if assumed:
             q = next(q for q in app.engine.questions() if q["id"] == qid)
             assert q["status"] == "answered" and q["answer"] == assumed
+
+
+async def test_confirming_the_assumption_in_the_picker_runs_nothing_again(app, llm):
+    """FR-11 R4: the picker's "Confirm the assumption": answered with what the output says, the step not out of date."""
+    async with app.run_test(size=(140, 45)) as pilot:
+        await pilot.press("r")
+        await settle(app, pilot)
+        qid = next(q["id"] for q in app.engine.questions() if q["step"] == "spec" and q["status"] == "open")
+        before = app.engine.evaluate(app.engine.by_name["spec"]).status
+        app.answer_question(qid)
+        await pilot.pause()
+        n = [c.value for c in app.screen.choices].index(CONFIRM) + 1
+        await pilot.press(str(n))
+        await settle(app, pilot)
+        q = next(q for q in app.engine.questions() if q["id"] == qid)
+        assert q["status"] == "answered" and q.get("confirmed") and q["answer"] == q["default_assumption"]
+        assert app.engine.evaluate(app.engine.by_name["spec"]).status == before == "done"
+        assert not app.engine.state.feedback.get("spec")
 
 
 async def test_gate_screen_follows_the_state(app):

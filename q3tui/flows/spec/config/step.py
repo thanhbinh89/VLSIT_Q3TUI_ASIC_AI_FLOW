@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
 from q3tui.core.project import sha256_json, write_json
-from q3tui.steps.common import Question, QuestionOption, assign_question_ids, load_answers
+from q3tui.steps.common import Question, QuestionOption, assign_question_ids, load_answers, used_question_ids
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.spec.lib.base import VlsitStep, rule_dirs
 from q3tui.flows.spec.lib.constraints import NotEvaluable, evaluate, in_range, to_int
@@ -322,7 +322,7 @@ class ConfigStep(VlsitStep):
         if problems:
             raise StepFailed("final_config.json does not match its schema: " + "; ".join(problems[:5]))
 
-        taken = set(answers) | set(closed)
+        taken = used_question_ids(engine, self, answers) | set(closed)  # (FR-11 R2)
         questions = [q for q in assign_question_ids(questions, previous_q, "Q-C", taken) if q.id not in answers]
         if previous is not None and self._content(previous) == self._content(data):
             ctx.unchanged = True

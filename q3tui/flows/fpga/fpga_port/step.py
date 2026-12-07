@@ -20,7 +20,7 @@ from q3tui.flows.rtl.lib import children
 from q3tui.flows.rtl.lib import skills as skillmod
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.steps.common import StepQuestions, assign_question_ids, load_answers, scoped, spec_block
+from q3tui.steps.common import StepQuestions, assign_question_ids, load_answers, scoped, spec_block, used_question_ids
 
 SYSTEM = skill_sections(Path(__file__).parent / "md" / "skill.md")["PORT"]
 FPGA_FLOW_FILE = Path(__file__).parents[1] / "FLOW.md"  # (the skill is found next to the fpga flow whichever flow file runs this step)
@@ -101,7 +101,7 @@ class Step(StepQuestions, FpgaStep):
             raise StepFailed(f"fpga_port: the porter could not run ({str(exc).splitlines()[0] if str(exc) else type(exc).__name__}); the scan found:\n"
                              + port.show(found)) from exc
         kept = [q for q in self.questions_list(engine) if q.id in answers]
-        asked = assign_question_ids(res.questions, kept, "FP", taken=set(answers))
+        asked = assign_question_ids(res.questions, kept, "FP", taken=used_question_ids(engine, self, answers))
         self.save_questions(engine, [*kept, *asked])
         self.write_questions_file(engine)
         modules = {f.stem for f in files}

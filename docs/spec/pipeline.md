@@ -224,6 +224,18 @@ Every step that can ask questions writes the conventional default into its outpu
   answered (`approve --force` overrides; `run --yes` forces with a warning naming them).
 - Answering an accepted question differently later works like any answer: the step
   becomes out of date.
+- **Confirm the assumption** (`q3tui answer ID --accept-default`, alias `--confirm`;
+  TUI: the picker's "Confirm the assumption (nothing runs again)", `/answer ID
+  --accept-default`; assistant: `confirm_question`; `Engine.confirm`): for an open question,
+  or one closed by its default, when the output already does what it assumes. The
+  question becomes *answered* with its `default_assumption`, kept with the accepted
+  defaults (`closed_questions` `how: confirmed`, shown as *confirmed*): the step's answers
+  file (an input of the step) is not written, no decision is handed to the step the
+  question belongs to, and no step becomes out of date. It is settled for the steps after
+  it like any answer. Refused for an answered question (answer it again), a proposal
+  (accept or reject it), a question with no assumption, and one whose default the output
+  does not contain yet (`StepDef.default_to_apply`). An answer typed with the same text is
+  still a real answer: the steps update with it (`answer all` relies on that) (FR-11 R4).
 - **Steps without a review gate**: their non-blocking questions are closed as *default
   accepted* when the run passes the step (nothing stays open forever). A blocking question
   stops the run with a **one-off review** (the gate dialog, `GateRecord.for_questions`):
@@ -240,6 +252,42 @@ Every step that can ask questions writes the conventional default into its outpu
 - **Reviewable items** (`StepDef.pending_reviews()`: flagged
   requirements, parameters) must be confirmed before a human gate approves;
   `pipeline.auto_confirm_reviews` confirms them for you.
+
+## Question ids and records
+
+A question's id stays with that question, and a record closes only the question it was
+given to (FR-11).
+
+- **Ids** (`steps.common.assign_question_ids`): the LLM returns the id of an unchanged
+  question (and `""` for a new one), but models copy an id from their prompt onto a
+  different question. A question keeps an id only when it is the same question: the
+  previous question with its very text, or the previous question of the id the model gave
+  when `same_question` holds (the same text, case and blanks aside, or a rewording: most
+  key words of the shorter text in the other, `_cover` >= 0.75, the test `drop_settled`
+  uses for repeats). Any other question is new, and a new question is numbered above
+  every id the step ever used (`used_question_ids`: its questions file, its answers file,
+  and its `accepted_defaults` and `closed_questions` in `pipeline.json`) — never an id
+  whose answer or default is still on file, every step and caller alike.
+- **Records** (`steps.common.question_status`, used by `Engine.questions` and every
+  questions Markdown): `closed_questions[step][id]` keeps the question text an answer or
+  default was given to (`Engine._close_question`), and a record closes the question only
+  when that text is the same question. Otherwise the question is *open* (an answer or
+  default given to another text closes nothing) and its default is taken like any new
+  question's (under auto-approve, accepted and recorded for its own text). A project
+  without records (answers files written before records, by hand) is read by id, as
+  before. The record also says how the id was closed last (`answered` / `default` /
+  `confirmed`), so a default accepted for a new text is not hidden by an older answer
+  still in the answers file.
+- **Projects from before FR-11:** a question whose record belongs to an older text is
+  listed open, marked `reused` ("id reused before FR-11: the record on file belongs to an
+  older question", with that question and how it was closed): `q3tui questions`, the
+  step's questions Markdown when it is next written. Nothing is written when a project is
+  opened: no step becomes out of date because of the update, and no file in `spec/` or
+  `src/` changes. Answering it (or confirming it, or accepting its default) records it
+  for its own text.
+- **Every text an id had** (`q3tui questions --all`; `Engine.questions` `earlier`): when an
+  id is closed for a text other than its record's, the older record moves to the record's
+  `earlier` list (text, answer, how, when).
 
 ## Questions go to the step they belong to
 
@@ -375,8 +423,9 @@ q3tui status                     # step states, staleness, open gates
 q3tui approve STEP|all [--force] # open questions → default accepted; blocking ones must be answered
 q3tui change STEP -m "..."       # request a change; the step re-runs with it ("[rtl:a] …" paragraphs: one per unit)
 q3tui reset STEP|all [--only] [-y]   # delete generated outputs (+ downstream) to start over; backed up first
-q3tui questions [--all]          # open questions from all steps
+q3tui questions [--all]          # open questions from all steps (--all: answered too, every earlier text of an id)
 q3tui answer [ID TEXT | all]     # answer one, all interactively, or `all`: every default
+q3tui answer ID --accept-default # confirm the question's assumption: answered, nothing runs again (alias --confirm)
 q3tui gate STEP MODE             # human | auto | auto_answer | none
 q3tui flow list | check [FLOW]   # flows; validate one
 q3tui tools init | check         # tools by role

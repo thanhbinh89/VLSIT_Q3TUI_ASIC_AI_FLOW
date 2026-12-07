@@ -24,7 +24,8 @@ from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
 from q3tui.core.importer import facts_block
 from q3tui.core.project import sha256_file, sha256_json
-from q3tui.steps.common import Question, QuestionOption, assign_question_ids, drop_settled, load_answers, settled_block, spec_block
+from q3tui.steps.common import (Question, QuestionOption, assign_question_ids, drop_settled, load_answers, settled_block, spec_block,
+                                used_question_ids)
 from q3tui.flows.rtl.lib import children
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.spec.parse import task as parse_prompts
@@ -468,7 +469,7 @@ class ParseStep(VlsitStep):
         """Ambiguity → questions (rounds counted per requirement), global questions of the LLM; answered ones are gone."""
         previous = self.questions_list(engine)
         kind = self.question_kind(engine)
-        taken = set(answers) | set(engine.state.closed_questions.get(self.name, {}))
+        taken = used_question_ids(engine, self, answers)  # ids used before are never given again (FR-11 R2)
         rounds: dict[str, int] = meta.setdefault("rounds", {})
         open_by_req = {m.group(1): q for q in previous if q.id not in answers and (m := re.match(r"(REQ-\d+)", q.question))}
         new: list[Question] = []

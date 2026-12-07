@@ -21,7 +21,7 @@ from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
 from q3tui.core.project import read_json, sha256_json, write_json
 from q3tui.steps.common import (Question, assign_question_ids, drop_settled, load_answers, render_questions, settled_block,
-                                    split_feedback)
+                                    split_feedback, used_question_ids)
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.rtl.lib import rules_check, synth
 from q3tui.flows.rtl.rtl import task as rtl_prompts
@@ -709,7 +709,8 @@ class RtlGenStep(VlsitStep):
             new += [(m, q) for q in fresh]
             if dropped:
                 ctx.emit("log", message=f"{m}: dropped question(s) already settled: " + ", ".join(sid for _, sid in dropped))
-        ided = assign_question_ids([q for _, q in new], [Question.model_validate(q) for q in prev_raw], "Q-R")
+        ided = assign_question_ids([q for _, q in new], [Question.model_validate(q) for q in prev_raw], "Q-R",
+                                   used_question_ids(engine, self, load_answers(answers_path)))  # (FR-11 R2)
         kept_ids = {q["id"] for q in kept}
         entries = kept + [{**q.model_dump(), "module": m} for (m, _), q in zip(new, ided) if q.id not in kept_ids]
         q_json.parent.mkdir(parents=True, exist_ok=True)
@@ -717,6 +718,7 @@ class RtlGenStep(VlsitStep):
         answers = load_answers(answers_path)
         qs = [Question.model_validate(q) for q in entries]
         if qs:
-            q_md.write_text(render_questions(qs, answers, f"Open questions — {self.title}", engine.state.accepted_defaults.get(self.name, {})))
+            q_md.write_text(render_questions(qs, answers, f"Open questions — {self.title}", engine.state.accepted_defaults.get(self.name, {}),
+                                             engine.state.closed_questions.get(self.name, {})))
         open_q = [q for q in qs if q.id not in answers]
         ctx.emit("questions", count=len(open_q), blocking=sum(q.blocking for q in open_q))

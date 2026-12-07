@@ -41,7 +41,7 @@ section". For broad rewrites use request_change (optionally for one section) and
 run_steps, which regenerates with the LLM spec writer.
 - A new section the user wants permanently: add_section (template) and, if they want \
 content now, write_section.
-- Intent: set_intent / append_intent. Questions: list_questions, answer_question. \
+- Intent: set_intent / append_intent. Questions: list_questions, answer_question, confirm_question. \
 Review: mark_reviewed (spec sections), approve, and the per-item reviews of the steps \
 (review_parse_requirement, review_config_parameter). \
 Pipeline: run_steps, stop_run, reset_step; the full unattended run of every flow (spec → rtl → dv → sanity → fpga): start_unattended / \
@@ -183,6 +183,13 @@ def assistant_tools(host: AssistantHost) -> list[SdkMcpTool]:
          _schema({"question_id": ("string", ""), "text": ("string", "")}, ["question_id", "text"]), scope=lambda a: (question_step(a["question_id"]), "answer a question of"))
     async def _answer(a):
         return eng.answer(a["question_id"], a["text"])
+
+    @add("confirm_question", "Confirm what a question assumes as its answer (open, or closed by its default) when the user agrees with "
+         "what the step already did: answered, nothing is handed on and no step runs again (answer_question with the same text would "
+         "update the steps).",
+         _schema({"question_id": ("string", "")}, ["question_id"]), scope=lambda a: (question_step(a["question_id"]), "answer a question of"))
+    async def _confirm(a):
+        return ops.confirm_question(a["question_id"])
 
     # -- spec template -----------------------------------------------------------------------
     @add("get_template", "The spec template: sections in order with id, title, required, guidance, fields.", none)

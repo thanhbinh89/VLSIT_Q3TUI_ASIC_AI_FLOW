@@ -41,6 +41,8 @@ from q3tui.core.icons import icon as I
 from q3tui.core.icons import set_style as set_icon_style
 from q3tui.tui.i18n import set_lang, t
 
+CONFIRM = "__confirm__"  # the question picker's "Confirm the assumption" (FR-11 R4)
+
 # step status -> (icon name, colour); the glyph comes from the icon set (settings: tui.icons)
 ICONS = {
     "done": ("done", "green"), "user": ("user", "green"), "stale": ("stale", "yellow"), "pending": ("pending", "grey50"),
@@ -1241,20 +1243,26 @@ class Q3TUIApp(App):
         if q is None:
             return
         if q.get("history"):
-            how = "default accepted" if q["status"] == "default" else "answered"
+            how = "default accepted" if q["status"] == "default" else "confirmed" if q.get("confirmed") else "answered"
             self.log_info(f"{qid} ({how} {q.get('closed_at', '').replace('T', ' ')}): {q['question']} → {q['answer']}  "
                           "— no longer asked by the latest output; request a change (c) to revisit it")
             return
 
-        def apply(text: str | None) -> None:
-            if text:
-                waiting = self.engine.state.gates.get(q["step"])
-                self.log_info(self.ops.answer(qid, text))
-                self.refresh_all()
-                if waiting and waiting.for_questions and q["step"] not in self.engine.state.gates:
-                    self._continue_run()  # its last blocking question is answered: carry on
+        def apply(result) -> None:
+            if result is None or not result.answer:
+                return
+            waiting = self.engine.state.gates.get(q["step"])
+            try:
+                self.log_info(self.ops.confirm_question(qid) if result.value == CONFIRM and result.text is None
+                              else self.ops.answer(qid, result.answer))
+            except EngineError as exc:
+                self._log_line(Text(str(exc), "red"))
+                return
+            self.refresh_all()
+            if waiting and waiting.for_questions and q["step"] not in self.engine.state.gates:
+                self._continue_run()  # its last blocking question is answered: carry on
 
-        self.push_screen(self.question_picker(q), lambda result: apply(result.answer) if result is not None else None)
+        self.push_screen(self.question_picker(q), apply)
 
     def question_picker(self, q: dict) -> ChoiceScreen:
         """The picker for one question: its suggested options (else the assumed answer), the current answer marked, and
@@ -1281,6 +1289,10 @@ class Q3TUIApp(App):
         for c in choices:
             if current and c.value.strip() == current:
                 c.description = ("your current answer" + (f" — {c.description}" if c.description else ""))
+        if assumed and q["status"] in ("open", "default") and not (step is not None and getattr(step, "proposes_only", False)):
+            # (FR-11 R4) the output already says it: answered, nothing handed on, no step runs again
+            choices.append(Choice(CONFIRM, "Confirm the assumption (nothing runs again)",
+                                  "keeps what the output says now as your answer; an option above is handed on and updates the steps"))
         return ChoiceScreen(f"Answer {qid}" + (" (blocking)" if q.get("blocking") else ""), choices, body=body, other=other,
                             other_title=f"Answer {qid}", other_value=current or assumed)
 
@@ -1488,7 +1500,13 @@ class Q3TUIApp(App):
                 self._log_line(self.engine.request_change(args[0], " ".join(args[1:])))
                 self.refresh_all()
             elif cmd == "answer":
-                self._log_line(self.ops.answer_all() if args == ["all"] else self.ops.answer(args[0], " ".join(args[1:])))
+                if "--accept-default" in args or "--confirm" in args:
+                    ids = [a for a in args if a not in ("--accept-default", "--confirm")]
+                    if len(ids) != 1:
+                        raise EngineError("usage: /answer <id> --accept-default  (confirms the question's assumption; nothing runs again)")
+                    self._log_line(self.ops.confirm_question(ids[0]))
+                else:
+                    self._log_line(self.ops.answer_all() if args == ["all"] else self.ops.answer(args[0], " ".join(args[1:])))
                 self.refresh_all()
             elif cmd == "gate":
                 if not args:

@@ -21,7 +21,8 @@ from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.spec.lib.base import VlsitStep
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.steps.common import Question, assign_question_ids, drop_settled, load_answers, render_questions, settled_block, split_feedback
+from q3tui.steps.common import (Question, assign_question_ids, drop_settled, load_answers, render_questions, settled_block, split_feedback,
+                                used_question_ids)
 
 PLAN = "test_plan.json"
 
@@ -199,7 +200,8 @@ class PlainPlan(VlsitStep):
                 ctx.emit("log", message="dropped question(s) already settled: " + ", ".join(sid for _, sid in dropped))
         new += [(q, {"code": "uncovered", "uncovered": list(cov["uncovered_req_ids"])}) for q in self._uncovered_question(cov, answers, prev_raw)]
         old_code = [q for q in prev_raw if q.get("code") and q["id"] in answers]
-        ided = assign_question_ids([q for q, _ in new], [Question.model_validate(q) for q in prev_raw], "Q-TP")
+        ided = assign_question_ids([q for q, _ in new], [Question.model_validate(q) for q in prev_raw], "Q-TP",
+                                   used_question_ids(engine, self, load_answers(answers_path)))  # (FR-11 R2)
         kept_ids = {q["id"] for q in kept} | {q["id"] for q in old_code}
         entries = kept + [q for q in old_code if q["id"] not in {n.id for n in ided}] + [
             {**q.model_dump(), **extra} for (_, extra), q in zip(new, ided) if q.id not in kept_ids]
@@ -207,6 +209,7 @@ class PlainPlan(VlsitStep):
         write_json(q_json, entries)
         qs = [Question.model_validate(q) for q in entries]
         if qs:
-            q_md.write_text(render_questions(qs, load_answers(answers_path), f"Open questions — {self.title}", engine.state.accepted_defaults.get(self.name, {})))
+            q_md.write_text(render_questions(qs, load_answers(answers_path), f"Open questions — {self.title}", engine.state.accepted_defaults.get(self.name, {}),
+                                             engine.state.closed_questions.get(self.name, {})))
         open_q = [q for q in qs if q.id not in load_answers(answers_path)]
         ctx.emit("questions", count=len(open_q), blocking=sum(q.blocking for q in open_q))

@@ -24,7 +24,8 @@ COMMANDS: dict[str, Command] = {
                     "RTL as it is at the end — a flow that changed the RTL makes the ones before run again", (("stop",),)),
     "approve": Command("<step>|all [--force]", "approve a review gate, or every gate waiting for review", ("gate", ("--force",))),
     "change": Command("<step> <text>", "queue a change request for a step", ("step",)),
-    "answer": Command("<id> <text> | all", "answer an open question, or `all`: every open question takes its default", ("question",)),
+    "answer": Command("<id> <text> | <id> --accept-default | all", "answer an open question; `--accept-default`: confirm its assumption "
+                      "(nothing runs again); `all`: every open question takes its default", ("question",)),
     "gate": Command("<step> [mode] [--session]", "gate mode of a step: human | auto | auto_answer | none (no mode: pick one)",
                     ("gate", ("human", "auto", "auto_answer", "none"), ("--session",))),
     "flow": Command("[name]", "switch to another flow of this project (no name: pick one; key F)", ("flow",)),

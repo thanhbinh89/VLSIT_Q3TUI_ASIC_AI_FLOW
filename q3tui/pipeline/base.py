@@ -210,6 +210,12 @@ class StepDef:
         refuses the gate unless forced or the project runs unattended (`engine.auto_reviews()`)."""
         return []
 
+    def question_id_is_its_subject(self, qid: str) -> bool:
+        """True when code gives this question's id from what it is about (a violation's signature, an issue's permanent id): an answer
+        stays with the id whatever the wording of the question. Otherwise (ids the LLM keeps and `assign_question_ids` numbers) an answer
+        or default closes the question only for the text it was given to (FR-11 R3, `steps.common.question_status`)."""
+        return False
+
     def default_to_apply(self, q: dict) -> str | None:
         """A question of this step whose default is NOT in its output yet (a change still to make): accepting the
         default hands this text back to the step as a change request. None: the default is already applied."""

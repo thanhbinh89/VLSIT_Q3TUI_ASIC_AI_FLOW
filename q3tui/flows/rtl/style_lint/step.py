@@ -20,7 +20,7 @@ from q3tui.flows.rtl.lib.models import Fix, FlagProblem, StyleVerdict
 from q3tui.flows.rtl.lib.tools import verible_tools
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
-from q3tui.steps.common import Question, assign_question_ids, load_answers, scoped
+from q3tui.steps.common import Question, assign_question_ids, load_answers, scoped, used_question_ids
 
 SYSTEM = skill_sections(Path(__file__).parent / "md" / "skill.md")["SYSTEM"]
 SKILLS = ["lint-triage"]
@@ -131,7 +131,7 @@ class Step(RtlFlowStep):
         unresolved = [f for f in left if f.module not in covered and f.rule not in covered]
         old = self.questions_list(engine)
         kept = [q for q in old if q.id in load_answers(self._q_paths(engine)[1])]
-        self.save_questions(engine, [*kept, *assign_question_ids(verdict.questions, kept, "SL", taken=set(load_answers(self._q_paths(engine)[1])))])
+        self.save_questions(engine, [*kept, *assign_question_ids(verdict.questions, kept, "SL", taken=used_question_ids(engine, self, load_answers(self._q_paths(engine)[1])))])
         await self._dispatch(ctx, rounds, limit, fixes, verdict.flag_problems)
         status = "fixes handed back" if (fixes or verdict.flag_problems) else ("accepted" if not left else "unresolved")
         write_json(self._report(engine), {**report, "rounds": meta["rounds"], "status": status,
