@@ -49,6 +49,10 @@ def _glob(name: str) -> str:
     return name.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")  # (waive_cdc patterns are globs: `[7:0]` is not a range)
 
 
+# The fields a waiver names with `-filter {<field> == "<value>"}` when the report gives no source, destination or convergence point (an INTEGRITY_*
+# tag names its object only there): VC Static X-2025.06 selects exactly the violations with that value (`waive_cdc -preview` on FX1B's csi2, FR-12).
+FILTER_FIELDS = ("SeqElement",)
+
 # A set of bit ranges as VC Static writes an object (`Q{ [13:10] ,[8:0] }`, `Q{ [0:7][138:137] ,[0:7][135:0] }`): its only braces in a message.
 _RANGES = re.compile(r"\{\s*(?:\[\d+(?::\d+)?\])+(?:\s*,\s*(?:\[\d+(?::\d+)?\])+)*\s*\}")
 
@@ -60,6 +64,16 @@ def _msg_glob(msg: str, role: str) -> str:
     if role == "rdc":
         return _glob(msg.replace("{", "*").replace("}", "*"))
     return _glob(msg).replace("{", "\\{").replace("}", "\\}")
+
+
+def _plain_msg(msg: str) -> bool:
+    """Whether a CDC message can be its own `-msg` pattern: no placeholder Q3TUI could not fill, no `* ?`, and no brace but those of a set of
+    bit ranges (written escaped, `_msg_glob`): the pattern then matches that text only."""
+    return bool(msg) and not PLACEHOLDER.search(msg) and not set(_RANGES.sub("", msg)) & set("{}*?")
+
+
+def _filterable(value: str) -> bool:
+    return bool(value) and not set(value) & set('"{}\\')  # (the value is written inside `{… == "…"}`)
 
 
 @functools.lru_cache(maxsize=8192)
@@ -161,8 +175,8 @@ def _to_points(v: dict) -> list[str]:
 
 def _selects(sel: tuple, w: dict) -> bool:
     """Whether a waiver selects violation `w` of its tag: the model of VC Static's matching the grouping relies on."""
-    if sel[0] == "filter":
-        return (w.get("fields") or {}).get("ConvergencePoint") == sel[1]
+    if sel[0] == "filter":  # (a field of the block equal to the value: `ConvergencePoint`, a `FILTER_FIELDS` one)
+        return (w.get("fields") or {}).get(sel[1]) == sel[2]
     if sel[0] == "from":
         to = _to_points(w)
         return sel[1] in _from_points(w) and (not to or sel[2] in to)
@@ -170,14 +184,14 @@ def _selects(sel: tuple, w: dict) -> bool:
 
 
 def _pick(v: dict, role: str, violations: list[dict] | None = None) -> tuple | None:
-    """The selector of a violation as data: ("filter", point) | ("from", source, destination) | ("msg", the pattern written, `_msg_glob`) |
-    None (see `selector`)."""
+    """The selector of a violation as data: ("filter", field, value) | ("from", source, destination) | ("msg", the pattern written,
+    `_msg_glob`) | None (see `selector`)."""
     msg = v.get("message", "")
     if role == "rdc":
         return ("msg", _msg_glob(msg, role)) if msg else None
     f = v.get("fields") or {}
     if v["tag"].startswith("CDC_COHERENCY") and f.get("ConvergencePoint"):
-        return ("filter", f["ConvergencePoint"])
+        return ("filter", "ConvergencePoint", f["ConvergencePoint"])
     dst = f.get("DestObject") or ""
     sources = [s for s in _from_points(v) if _plain(s)]
     if sources and _plain(dst) and "DestObject" not in (v.get("nested") or {}):
@@ -185,7 +199,14 @@ def _pick(v: dict, role: str, violations: list[dict] | None = None) -> tuple | N
         others = [w for w in violations or [] if w["tag"] == v["tag"] and w["id"] != v.get("id")]
         alone = [s for s in [first, *sorted(sources)] if not any(_selects(("from", s, dst), w) for w in others)]
         return ("from", (alone or [first])[0], dst)  # (a source no other violation of the tag has: the waiver selects this one only)
-    if "nested" in v and (f.get("SrcObject") or dst) and msg and not PLACEHOLDER.search(msg) and not set(_RANGES.sub("", msg)) & set("{}*?"):
+    if not (f.get("SrcObject") or dst or f.get("ConvergencePoint")):  # (FR-12: its object only in another field, or none)
+        forms = [("filter", n, f[n]) for n in FILTER_FIELDS if _filterable(f.get(n) or "")]
+        if "nested" in v and _plain_msg(msg):
+            forms.append(("msg", _msg_glob(msg, role)))
+        others = [w for w in violations or [] if w["tag"] == v["tag"] and w["id"] != v.get("id")]
+        alone = [s for s in forms if not any(_selects(s, w) for w in others)]
+        return (alone or forms or [None])[0]  # (the first form that selects this violation alone, else the first: `shared` groups it)
+    if "nested" in v and (f.get("SrcObject") or dst) and _plain_msg(msg):
         return ("msg", _msg_glob(msg, role))  # (its braces, if any, are sets of bit ranges: written escaped, they match that text only)
     return None
 
@@ -202,6 +223,11 @@ def selector(v: dict, role: str, violations: list[dict] | None = None) -> str | 
     Q3TUI could not fill, with `* ?`, or with braces that are not a set of bit ranges (a glob that could match more). None: no selector (the
     decision becomes a question).
 
+    A CDC violation with no source, destination or convergence point (an INTEGRITY_* tag, FR-12): the field that names its object
+    (`FILTER_FIELDS`: `-filter {SeqElement == "<value>"}`), else its message when it is plain text (`-msg`, as above; a `SETUP_*` without
+    objects too), whichever selects no other violation of the tag in `violations` first; a form that selects others too is still written
+    when the review waived them all (`waiver_plan`).
+
     `-from` names one source of the violation: the first, unless another violation of the tag in `violations` (the report) has it too (a
     CDC_COHERENCY_BUS_NOCONV is selected by `-from` alone), or VC Static wrote it as a set of bit ranges (`Q{ [13:10] ,[8:0] }`, which
     `-from` never matches): then another of its sources that selects it alone, if it has one."""
@@ -209,7 +235,7 @@ def selector(v: dict, role: str, violations: list[dict] | None = None) -> str | 
     if sel is None:
         return None
     if sel[0] == "filter":
-        return f'-filter {{ConvergencePoint == "{sel[1]}"}}'
+        return f'-filter {{{sel[1]} == "{sel[2]}"}}'
     if sel[0] == "from":
         return f"-from {{{_glob(sel[1])}}} -to {{{_glob(sel[2])}}}"
     return f"-msg {{{sel[1]}}}"
@@ -218,9 +244,14 @@ def selector(v: dict, role: str, violations: list[dict] | None = None) -> str | 
 def no_selector_reason(v: dict) -> str:
     """Why a violation has no selector (the reason of the question its `waive` becomes)."""
     f = v.get("fields") or {}
-    if not (f.get("SrcObject") or f.get("DestObject") or f.get("ConvergencePoint")):
-        return "the tool's report does not say which objects it is about"
     left = PLACEHOLDER.search(v.get("message", ""))
+    if not (f.get("SrcObject") or f.get("DestObject") or f.get("ConvergencePoint")):
+        what = f"the tool's report names no object a waiver can select it by ({', '.join(('SrcObject', 'DestObject', 'ConvergencePoint', *FILTER_FIELDS))})"
+        if left:
+            return f"{what} and Q3TUI cannot fill its message's [{left.group(1)}]"
+        if f and "nested" not in v:
+            return f"{what} and its report was read by an older Q3TUI, whose messages are not matched (run the analysis again)"
+        return f"{what} and its message is no plain text to match"
     if left:
         return f"no waiver can name its objects and Q3TUI cannot fill the message's [{left.group(1)}]"
     return ("no waiver can name its objects (given only inside the report's lists, or as a set of bit ranges) and its message is no plain "
