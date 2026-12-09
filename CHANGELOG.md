@@ -14,6 +14,10 @@
   questions file with the step's own writer (the plain testbench's `tb.md` keeps its title), and a step that takes that file as
   an input and was up to date stays so with its inputs hash unchanged: confirming a `tb` question of the plain testbench no
   longer makes `simulate` out of date. docs/spec/pipeline.md "Question ids and records".
+- Sanity CDC waivers for a violation without source, destination or convergence point (FR-12): an INTEGRITY_* violation that names
+  its object only as `SeqElement` (`INTEGRITY_ASYNCRESET_COMBO_MUX`) is waived with `-filter {SeqElement == "<element>"}`, else by
+  its message when that is plain text (a `SETUP_*` without objects too), instead of becoming a question. Waiver scripts of other
+  violations are unchanged. docs/spec/sanity-flow.md "How a waiver names its violations".
 
 ## 0.1.0 — 2026-10 (Beta)
 

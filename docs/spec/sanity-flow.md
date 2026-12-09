@@ -49,7 +49,7 @@ Every violation gets exactly one decision:
 
 | Action | Meaning | Then |
 |---|---|---|
-| `waive` | safe, under a knowledge rule whose conditions were all verified and cited (`rule`: K3, U1, …) or by a design reason with its evidence | a `waive_cdc` / `waive_rdc` command in `build/sanity/<role>_waive.tcl`, applied by `<role>_check`. A waiver the report cannot express (no objects named, or only a message with a placeholder Q3TUI cannot fill), or one that would also waive a violation the review did not waive, becomes an `ask`, never an assumption (see "How a waiver names its violations") |
+| `waive` | safe, under a knowledge rule whose conditions were all verified and cited (`rule`: K3, U1, …) or by a design reason with its evidence | a `waive_cdc` / `waive_rdc` command in `build/sanity/<role>_waive.tcl`, applied by `<role>_check`. A waiver the report cannot express (no object a waiver selects by and a message that is no plain text, e.g. with a placeholder Q3TUI cannot fill), or one that would also waive a violation the review did not waive, becomes an `ask`, never an assumption (see "How a waiver names its violations") |
 | `fix_rtl` | the RTL is unprotected (the usual answer for a structural problem): one module, the smallest structural change, reusing the synchronizers the design already has; the review checks that it removes the violation and creates no new crossing | scoped change request `[rtl:<module>] …` for the owner flow's `rtl` step |
 | `spec` | only when the spec text is missing, ambiguous or contradicts what the design must do (not to restate what the RTL should already do); `change` is the exact new requirement text | change request for the owner flow's `spec` step, asking to change only the affected requirements |
 | `sdc` | a constraint is missing or wrong in the SDC (e.g. a `set_max_delay` on a data path, a clock group, a reset input delay) | the exact SDC command(s) in `sdc_request` and a question; `sanity_handoff` adds plain constraint commands to `constraints/sdc/extra.tcl` (see Hand-off); anything else stays yours |
@@ -164,7 +164,9 @@ it), and a report read then (no `nested`) keeps that identity in the check, whic
 | a source and a destination outside its lists | `-from {<source>} -to {<destination>}` (names escaped as globs: `Q\[9\]`) | `CDC_UNSYNC_*`, `CDC_SYNC_*` (objects as fields of the block), `CDC_COHERENCY_BUS_NOCONV` (the sources of its paths) |
 | objects, its destinations only inside lists | `-msg {<message>}` | `CDC_COHERENCY_MULTI_SYNC` |
 | objects, its source or destination a set of bit ranges (`Q{ [0:7][138:137] ,[0:7][135:0] }`) | `-msg {<message>}`, its `{ } [ ]` escaped (`Q\{ \[0:7\]\[138:137\] ,\[0:7\]\[135:0\] \}`) | `CDC_UNSYNC_DATA` of a register read from a FIFO's storage |
-| no object, a message with a placeholder left, with `* ?` or with braces that are not a set of bit ranges | none: the `waive` becomes `ask` | `SETUP_*` without objects |
+| no source, destination or convergence point; its object in a field of `waivers.FILTER_FIELDS` (`SeqElement`) | `-filter {SeqElement == "<element>"}`; the message (next row) when another violation of the tag has the same element | `INTEGRITY_ASYNCRESET_COMBO_MUX` |
+| no source, destination or convergence point, no such field; its message plain text | `-msg {<message>}` (as above) | `SETUP_*` without objects |
+| no object it can be selected by, and a message with a placeholder left, with `* ?` or with braces that are not a set of bit ranges | none: the `waive` becomes `ask` | |
 | RDC (`report_rdc -list`: the message only) | `-msg {<message>}` (`{ }` → `*`) | `RDC_*` |
 
 What VC Static X-2025.06 matches (`waive_cdc -preview` on crg, uart, timer and plic; `tests/test_sanity_fr03.py` fakes the same): `-from` the source
@@ -185,8 +187,22 @@ registers, and what it selects is plain text equality. The model of the matching
 CDC message matches itself only; an RDC message's `*` (its `{ }`) matches every violation of the tag whose message fits, and the grouping below
 counts those too.
 
-**One waiver per selector.** A waiver applies to every violation of its tag it matches (`waivers.shared`: the same convergence point, a message its
-`-msg` pattern matches, a source another violation has too). It is written once, named after its first violation (`# W_V5 selects V5, V6, …`), and only when the review waived every
+A violation that names no source, destination or convergence point names its object, if at all, in a field of its own description: an
+`INTEGRITY_ASYNCRESET_COMBO_MUX` is `[PinType] pin of [ElemType] element [SeqElement] is driven by [ComboType]`, its object the `SeqElement`
+(`u_csi2_ctrl/u_csi2_rst_sync_0/reg_sync`, the clear pin of a reset synchronizer driven by the gate the spec prescribes). Measured on FX1B's `csi2`
+(FR-12, `waive_cdc -preview` on its two such violations): `-tag` alone selects both; `-filter {SeqElement == "<element>"}` selects that one alone, and so
+does the whole message (`-msg {Clear pin of sequential element u_csi2_ctrl/u_csi2_rst_sync_0/reg_sync is driven by combinational logic}`); `-to` with the
+element selects nothing. Q3TUI writes the filter for the fields it was measured for (`waivers.FILTER_FIELDS`: `SeqElement` only; its value without
+`" { } \`), else the message when it is plain text, as for a `SETUP_*` without objects; of the two, the first that selects no other violation of the tag
+(two violations of one element on different pins: each by its message). The model (`_selects`) reads a filter as "the field equals the value". A
+violation with neither is a question ("the tool's report names no object a waiver can select it by (SrcObject, DestObject, ConvergencePoint, SeqElement)
+and Q3TUI cannot fill its message's [Field]" / "… and its message is no plain text to match"). `tests/test_sanity_fr12.py` fakes the tool as
+measured. A question an earlier Q3TUI stored for such a violation ("… cannot be waived by command (the tool's report does not say which objects it
+is about). Accept it as open?") stays while the RTL, the SDC and the knowledge are unchanged (nothing is stale): answer it (e.g. "Waive it: …") and
+the next run reviews that violation again, alone, and writes its waiver.
+
+**One waiver per selector.** A waiver applies to every violation of its tag it matches (`waivers.shared`: the same convergence point or filter field, a
+message its `-msg` pattern matches, a source another violation has too). It is written once, named after its first violation (`# W_V5 selects V5, V6, …`), and only when the review waived every
 violation it selects. Otherwise the waived ones become `ask` ("V1 can be waived only together with V2, which stays open. Accept V1 as open?") and no
 waiver is written: their own decision is kept with them (`shared`) and taken up again by the next review, so once the others are waived too, one waiver
 covers them all.

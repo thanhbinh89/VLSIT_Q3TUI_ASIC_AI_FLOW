@@ -278,8 +278,10 @@ def test_a_message_with_a_placeholder_is_never_a_selector():
     (v,) = _read(SYNC_CTRL.replace("  SrcObject                 : u_crg_cmon/reg_gray_ls/Q[15:0]\n", ""))  # (no source: no -from)
     assert v["message"].endswith("[DestClockInfoList]") and waivers.selector(v, "cdc") is None
     assert "[SrcObject]" in waivers.no_selector_reason(v) or "[DestClockInfoList]" in waivers.no_selector_reason(v)
-    (g,) = _read(CLOCK_GROUP_MISSING)
-    assert waivers.selector(g, "cdc") is None and "does not say which objects" in waivers.no_selector_reason(g)  # (as before: a question)
+    (g,) = _read(CLOCK_GROUP_MISSING)  # (no object at all: its plain message names it since FR-12 R2; a question before)
+    assert waivers.selector(g, "cdc") == "-msg {Primary Clock vclk_async is not specified in any user-defined clock group.}"
+    g = {**g, "message": "[ClkType] vclk_async is not specified in any user-defined clock group."}
+    assert waivers.selector(g, "cdc") is None and "names no object a waiver can select it by" in waivers.no_selector_reason(g)
 
 
 # -- virtual clocks (T5) ----------------------------------------------------------------------------------------------------------------------------------
