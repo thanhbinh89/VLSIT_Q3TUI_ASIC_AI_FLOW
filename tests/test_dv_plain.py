@@ -1105,6 +1105,57 @@ def test_without_an_unattended_run_an_rtl_fix_waits_for_you_to_run_the_owner_flo
     assert any("run it (q3tui --flow owner run)" in e["message"] for e in ev if e["kind"] == "error")
 
 
+TB_AND_RTL_BUG = [{"id": "TC-002", "verdict": "tb_bug", "summary": "the check samples a cycle early", "request": "sample after the edge"},
+                  {"id": "TC-002", "verdict": "rtl_bug", "module": "leaf_b", "summary": "b late", "request": "register b"}]
+
+
+def test_fr13_b_a_round_with_a_tb_fix_and_an_rtl_fix_runs_the_owner_flow_before_the_next_simulation(tmp_path, tools_dir, llm):
+    """FX1B venc_tq dv_run6: one simulate round handed a fix to tb and one to the rtl flow; the loop must not simulate the RTL the triage found
+    wrong again: the owner flow first, then tb, then simulate once."""
+    failing(tmp_path, tools_dir, llm, TB_AND_RTL_BUG)
+    eng = owner_flow(tmp_path)
+    eng.project.cfg.pipeline.auto_approve = True
+    anyio.run(lambda: eng.run())
+    ev = run_events(tmp_path)
+    started = [e["step"] for e in ev if e["kind"] == "step_started"]
+    assert started == ["tb", "simulate", "rtl", "tb", "simulate"]           # (the owner's rtl, then tb with its fix, then one simulation)
+    assert llm.vlsit_triage_calls == 2
+    # the second round: the fake RTL step left leaf_b as it was (stalled), so the loop stops — without a third simulation for the tb fix alone
+    errors = [e["message"] for e in ev if e["kind"] == "error"]
+    assert any("the RTL did not change after the owner flow ran" in m and "The tb fix(es) of this round wait in their change requests" in m for m in errors)
+    after = Engine(Project.open(tmp_path))
+    assert after.state.feedback.get("tb") and not after.state.step_meta["simulate"].get("loop")
+
+
+def test_fr13_b_an_rtl_fix_this_run_does_not_apply_holds_the_tb_fix_of_the_same_round(tmp_path, tools_dir, llm):
+    """Not an unattended run: the RTL fix waits for you to run the owner flow, so the tb fix of the same round waits too (taken with the new RTL)."""
+    eng = failing(tmp_path, tools_dir, llm, TB_AND_RTL_BUG)
+    with pytest.raises(StepFailed, match="handed to the rtl flow") as exc:
+        run_step(eng, "simulate")
+    assert "The tb fix(es) of this round wait in their change requests" in str(exc.value)
+    meta = eng.state.step_meta["simulate"]
+    assert not meta.get("loop") and meta["rounds"] == 1                     # (no round on the RTL the triage found wrong)
+    assert [f.split(" From")[0] for f in eng.state.feedback["tb"]] == ["[tb:TC-002]"]
+
+
+def test_fr13_b_an_rtl_fix_handed_over_again_before_it_was_applied_is_one_try(tmp_path, tools_dir, llm):
+    """B2: two rounds simulated before the RTL fix was applied hand it over twice against the same RTL; once the RTL changed, that is one try,
+    not `escalate_after_repeats` (2) of them: the fix goes over again instead of a question."""
+    eng = failing(tmp_path, tools_dir, llm, RTL_BUG)
+    for _ in range(2):
+        with pytest.raises(StepFailed, match="handed to the rtl flow"):
+            run_step(eng, "simulate")
+    leaf = tmp_path / "src/rtl/leaf_b.sv"
+    leaf.write_text(leaf.read_text() + "// changed by the rtl flow\n")      # (the rtl flow applied it)
+    with pytest.raises(StepFailed, match="handed to the rtl flow"):
+        run_step(eng, "simulate")
+    assert not eng.by_name["simulate"].question_list(eng)
+    leaf.write_text(leaf.read_text() + "// and again\n")                     # (a second version of the RTL with the same failure: two tries)
+    with pytest.raises(StepFailed, match="need your decision"):
+        run_step(eng, "simulate")
+    assert "keeps failing" in eng.by_name["simulate"].question_list(eng)[0]["question"]
+
+
 def test_a_fix_loop_under_auto_answer_does_not_approve_a_step_that_went_pending(tmp_path, tools_dir, llm):
     eng = failing(tmp_path, tools_dir, llm, [{"id": "TC-002", "verdict": "tb_bug", "summary": "wrong value", "request": "use the spec's value"},
                                              {"id": "TC-002", "verdict": "rtl_bug", "module": "leaf_b", "summary": "b late", "request": "register b"},

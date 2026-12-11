@@ -11,6 +11,10 @@ verdict per failure and code dispatches it, the way the rtl flow's smoke test do
 - `rtl_bug`: a change request for the `rtl` step of the flow that owns the RTL (`handoff_flow` of the tb options, default `rtl`), scoped to the module (`[rtl:<module>] …`). That flow has to run
   to apply it; the RTL is an input of `tb`, so `tb` and `simulate` then run again on the new RTL. In an unattended run (`engine.unattended_run`) the fix loop runs that flow itself
   (`engine.hand_to_flow`), bounded like the tb fixes; a round after which the RTL did not change, or the failures did not go down, stops it. Otherwise `simulate` stays failed until you run it.
+  The owner flow's fixes always come before the next simulation (FR-13 B1): in a round that also fixes `tb` / `prepare`, the fix loop runs the owner flow first, then
+  those steps, then `simulate` once; when this run does not apply the RTL fix (not unattended, or stalled), it does not simulate again for the tb / prepare fixes
+  alone — they wait in their change requests for the run after the owner flow's. An RTL fix counts toward `escalate_after_repeats` once per version of the RTL it
+  was handed over against (FR-13 B2: handed over again by a round simulated before it was applied, it is still one try).
 - `spec_issue` / `unsure`, or a failure that keeps coming back after its fix was handed over: a blocking question for you (spec_gap / design_choice); nothing is changed.
   The triage gives the ways to settle it (`options`, the recommended one first: the pick list, and the default), and the decision it waits for (`decision`):
   the failures that wait for the same decision are one question. In an unattended run a fix that keeps coming back first gets one wider try instead of the
@@ -242,9 +246,14 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     by_module: dict[str, list[Verdict]] = {}
     by_decision: dict[str, list[Verdict]] = {}  # (failures that wait for the same decision: one question)
     seen: dict[str, int] = {}
+    tried: dict[str, set] = {}  # rtl_bug key → the versions of the RTL it was handed over against
     for h in history:  # (an RTL fix counts once the RTL changed after it: one handed over and never applied was not tried)
-        if not h["key"].startswith("rtl_bug|") or h.get("rtl") not in (None, now_rtl):
+        if not h["key"].startswith("rtl_bug|"):
             seen[h["key"]] = seen.get(h["key"], 0) + 1
+        elif h.get("rtl") not in (None, now_rtl):
+            tried.setdefault(h["key"], set()).add(h["rtl"])
+    # (… and once per version of the RTL: the same fix handed over again by a round simulated before it was applied is one try, FR-13 B2)
+    seen.update({k: len(v) for k, v in tried.items()})
     report = {"round": rounds + 1, "failures": failures, "verdicts": [], **({"debug_runs": probe.runs} if probe is not None else {})}
     wider: dict[str, str] = {}  # rtl unit → what the earlier tries were (the wider try of a fix that keeps coming back)
     for v in verdicts:
@@ -333,16 +342,21 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
         engine.hand_to_flow(step.name, owner)
         meta["rounds"], meta["flow_round"] = rounds + 1, {"rtl": now_rtl, "failed": len(failures)}
         ctx.emit("log", message=f"simulate: the {owner} flow runs next for {', '.join(handed)}, then tb and simulate again")
-    if to_tb or to_prep or run_owner:
-        if (handed and not run_owner) or asks:
-            said = [("also handed to the RTL flow: " + ", ".join(handed) + (f" ({stalled} after the last {owner} flow run: run it yourself)" if stalled else ""))
-                    if handed and not run_owner else "", f"{len(asks)} question(s) wait for you" if asks else ""]
-            ctx.emit("warning", message="; ".join(x for x in said if x))
+    # an RTL fix this run does not apply (not unattended, or the last owner flow run did not help) holds the loop too: a round of tb / prepare fixes
+    # alone would simulate the RTL the triage just found wrong again (FR-13 B1) — their change requests wait and are taken in the same update
+    waits = bool(handed) and not run_owner
+    if (to_tb or to_prep or run_owner) and not waits:
+        if asks:
+            ctx.emit("warning", message=f"{len(asks)} question(s) wait for you")
         return
     if handed:
+        meta["loop"] = False
         why = f"{stalled} after the {owner} flow ran for the last fixes; " if stalled else ""
+        also = [w for w, n in (("tb", to_tb), ("prepare", to_prep)) if n]
+        held = (f" The {' and '.join(also)} fix(es) of this round wait in their change requests: that run takes them with the new RTL, and simulate runs once on it "
+                "(no round on the RTL the triage found wrong)." if also else "")
         raise StepFailed(f"simulate: RTL bug(s) handed to the {owner} flow ({'; '.join(handed)}): {why}run it (q3tui --flow {owner} run), then this flow again: the RTL is an input of tb, "
-                         f"so tb and simulate run on the new RTL.\n{summary}")
+                         f"so tb and simulate run on the new RTL.{held}" + (f" {len(asks)} question(s) wait for you as well." if asks else "") + f"\n{summary}")
     if not asks:
         raise StepFailed(f"simulate: the triage gave no verdict to act on:\n{summary}")
     meta["rounds"] = rounds + 1  # (a round that only asks counts too: answered with the defaults by an unattended run, it must not go on forever)
