@@ -1342,3 +1342,116 @@ def test_refused_ppa_fixes_are_not_pending_and_show_the_owner(proj):
     assert step._pending(eng) == [] and step._rtl_fixes(eng) == [] and step.follow_up(eng) is None
     assert handoff_label(fixes[0]) == ("refused → ../cha", "red")
     assert handoff_label(fixes[1]) == ("→ owner:spec", "green") and handoff_label({"id": "F3"}) == ("not yet", "yellow")
+
+
+# -- FR-13 D: proposals within the project's RTL rules, scoped to every module they change -----------------------------------------------------
+
+FR13_REPORT = {"part": "xc7k325tffg900-2", "stage": "post-synthesis", "top": "blk", "clocks": [{"name": "i_clk", "period_ns": 5.0, "freq_mhz": 200.0}],
+               "targets": {"min_slack_ns": 0}, "timing": {"wns_ns": -1.2}, "utilization": {"lut": {"used": 10, "available": 100, "pct": 10}},
+               "critical_path": {"from": "i_a", "to": "o_y"}, "verdict": {"timing": "fail", "plausibility": "pass"}}
+
+
+class SeqLLM:
+    """The optimizer's answers in turn (the last one again after that)."""
+
+    def __init__(self, *plans):
+        self.plans, self.stages = list(plans), []
+
+    async def __call__(self, stage, cfg, emit):
+        from q3tui.llm.runtime import StageResult
+
+        self.stages.append(stage)
+        emit.add_cost(0.01)
+        return StageResult("ok", self.plans[min(len(self.stages), len(self.plans)) - 1], 0.01, 2, "s")
+
+
+def _fr13_project(proj):
+    (proj.schemas_dir / "ppa_report.json").write_text(json.dumps(FR13_REPORT))
+    (proj.root / "src/rtl/blk2.sv").write_text("module blk2 (input i_a, output o_b);\n  assign o_b = i_a;\nendmodule\n")
+    (proj.root / "config").mkdir(exist_ok=True)
+    (proj.root / "config" / "rtl_rules.md").write_text("# Project rules\n\n- **PRJ-07** Every multiplier operand is an unsigned vector.\n")
+    return Engine(proj)
+
+
+def _signed_fix(change="compute the multiply-add from `$signed(w_coef)` operands, one DSP per lane"):
+    from q3tui.flows.fpga.lib.plan import Fix
+
+    return Fix(target="rtl", module="blk", change=change, why="worst path i_a → o_y", expected="-1.0 ns")
+
+
+async def test_fr13_d_the_optimizer_has_the_projects_rule_files_yours_first(proj, monkeypatch):
+    """D1: the rule stack the rtl step writes the RTL by (config/rtl_rules.md in front of rtl_rule_default.md) is in the optimizer's task."""
+    from q3tui.flows.fpga.lib.plan import Fix, PpaPlan
+    from q3tui.llm import runtime
+
+    eng = _fr13_project(proj)
+    fake = SeqLLM(PpaPlan(analysis="a", fixes=[Fix(target="rtl", module="blk", change="register i_a before the add", why="worst path")]))
+    monkeypatch.setattr(runtime, "run_stage", fake)
+    await eng.run_step(eng.by_name["ppa_optimize"])
+    (stage,) = fake.stages
+    p = stage.prompt
+    assert "## The project's RTL rules" in p and "PRJ-07" in p and "## rtl_rule_default.md" in p and "TYP-01" in p
+    assert p.index("PRJ-07") < p.index("## rtl_rule_default.md") < p.index("## Targets missed")  # (yours first; the static part first)
+    assert "names them all: `module` the main one, `also` the others" in stage.system_prompt
+    assert [f["id"] for f in json.loads((proj.schemas_dir / "ppa_plan.json").read_text())["fixes"]] == ["F1"]
+
+
+@pytest.mark.parametrize("second", ["compliant", "still_signed"])
+async def test_fr13_d_a_fix_the_rules_forbid_is_asked_again_and_never_offered_as_it_was(proj, monkeypatch, second):
+    """D1: FX1B venc_tq F26 (`$signed` operands under TYP-01) — asked once more in the same session; what still breaks the rules is dropped."""
+    from q3tui.flows.fpga.lib.plan import Fix, PpaPlan
+    from q3tui.llm import runtime
+
+    eng = _fr13_project(proj)
+    plain = Fix(target="rtl", module="blk", change="register i_a before the add", why="worst path")
+    again = _signed_fix("write the multiply-add on offset-binary unsigned vectors (bias 2^15), one DSP per lane") if second == "compliant" else _signed_fix()
+    fake = SeqLLM(PpaPlan(analysis="a", fixes=[_signed_fix(), plain]), PpaPlan(analysis="a", fixes=[again, plain]))
+    monkeypatch.setattr(runtime, "run_stage", fake)
+    await eng.run_step(eng.by_name["ppa_optimize"])
+    first, ask = fake.stages
+    assert ask.resume == "s" and "within the project's RTL rules" in ask.prompt and "Fix 1 (blk)" in ask.prompt and "[P22]" in ask.prompt
+    plan = json.loads((proj.schemas_dir / "ppa_plan.json").read_text())
+    if second == "compliant":
+        assert [f["change"].split(" (")[0] for f in plan["fixes"]] == ["write the multiply-add on offset-binary unsigned vectors", "register i_a before the add"]
+    else:
+        assert [f["id"] for f in plan["fixes"]] == ["F2"]
+        assert plan["dropped"] == ["fix 1: forbidden by the project's RTL rules: signed data, a $signed cast or a signed literal (TYP-01: unsigned vectors) "
+                                   "(`$signed`) [P22]"]
+
+
+async def test_fr13_d_a_fix_that_needs_another_modules_port_goes_to_every_module_it_names(proj, monkeypatch):
+    """D2: FX1B venc_tq TC-013 — a fix scoped to one module that needs a new output of another was a no-op (the new input tied to 0). A fix names
+    all the modules it changes (`also`); the hand-off scopes the request to each of them; an unknown one drops the fix."""
+    from q3tui.flows.fpga.lib.plan import Fix, PpaPlan
+    from q3tui.llm import runtime
+
+    _owner_flow(proj)
+    _fork(proj, ppa_optimize=("handoff_flow: rtl", "handoff_flow: owner"))
+    eng = _fr13_project(proj)
+    span = Fix(target="rtl", module="blk", also=["blk2"], change="register o_b in blk2 and take it through a new port of blk", why="worst path")
+    ghost = Fix(target="rtl", module="blk", also=["nowhere"], change="x", why="y")
+    monkeypatch.setattr(runtime, "run_stage", SeqLLM(PpaPlan(analysis="a", fixes=[span, ghost])))
+    await eng.run_step(eng.by_name["ppa_optimize"])
+    plan = json.loads((proj.schemas_dir / "ppa_plan.json").read_text())
+    assert [f["id"] for f in plan["fixes"]] == ["F1"] and plan["fixes"][0]["also"] == ["blk2"]
+    assert plan["dropped"] == ["fix 2: unknown module 'nowhere' among the modules it needs"]
+    Ops(eng).run_action("ppa_handoff", ids="F1")
+    reqs = Engine(proj, flow=flows.load_flow("owner", proj.root)).state.feedback["rtl"]
+    assert sorted(r.split("]")[0] + "]" for r in reqs) == ["[rtl:blk2]", "[rtl:blk]"]
+    assert all("This change spans blk, blk2: make this module's part of it" in r for r in reqs)
+
+
+def test_fr13_d_the_rules_of_the_rtl_owner_and_the_constructs_they_forbid(proj):
+    """owner_rules: the rtl step's rule files (pipeline.step_options.rtl on top), yours first; proposal_problems: what the profile forbids by code."""
+    from q3tui.flows.rtl.lib import rules, rules_check
+
+    assert rules.owner_rules(proj) == (["rtl_rule_default.md"], {})
+    _fr13_project(proj)
+    proj.cfg.pipeline.step_options["rtl"] = {"naming": {"forbid_signed": False}}
+    assert rules.owner_rules(proj) == (["config/rtl_rules.md", "rtl_rule_default.md"], {"forbid_signed": False})
+    assert [f.name for f in rules.files(proj, ["config/rtl_rules.md", "rtl_rule_default.md"])] == ["rtl_rules.md", "rtl_rule_default.md"]
+    prof = rules_check.profile_for(["config/rtl_rules.md", "rtl_rule_default.md"])
+    found = rules_check.proposal_problems("The operands are `$signed({1'b0, w_mf})` and 16'sd3; a casex on the opcode", prof)
+    assert [v.rule for v in found] == ["P3", "P22"]
+    assert rules_check.proposal_problems("two's-complement values as unsigned vectors, offset binary (bias 2^15)", prof) == []
+    assert rules_check.proposal_problems("$signed(a)", rules_check.profile_for(["rtl_rule_default.md"], {"forbid_signed": False})) == []

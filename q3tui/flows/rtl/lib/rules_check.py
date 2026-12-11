@@ -386,6 +386,27 @@ def check_source(text: str, module: str, prof: Profile, is_package: bool = False
 _REQ = re.compile(r"\bREQ-\d{3,}\b")
 
 
+def proposal_problems(text: str, prof: Profile) -> list[Violation]:
+    """What a proposed RTL change (a PPA fix, a simulation triage's request: prose with code in it) names that the rule profile forbids by code
+    (FR-13 D1): signed data, casts and literals (P22), casex / casez (P3), `define (P12), testbench-only system tasks (P14) — the checks of
+    `check_source` that read text, without those that prose would trip (`#3`, a word like `int`). A proposal that names a construct only to
+    take it out says so in other words."""
+    out: list[Violation] = []
+    checks = [(r"\bcasex\b", "P3", "casex")]
+    if prof.forbid_casez:
+        checks.append((r"\bcasez\b", "P3", "casez"))
+    if prof.forbid_define:
+        checks.append((r"`(?:define|undef)\b", "P12", "a `define / `undef macro"))
+    if prof.forbid_signed:
+        checks.append((r"\$signed\b|\bsigned\b|\d'[sS][bdhoBDHO]", "P22", "signed data, a $signed cast or a signed literal (TYP-01: unsigned vectors)"))
+    checks.append((r"\$(?:display|write|random|urandom|finish|fatal|stop|monitor|strobe|dumpfile|dumpvars)\b", "P14", "a testbench-only system task"))
+    for pattern, rule, what in checks:
+        m = re.search(pattern, text or "")
+        if m:
+            out.append(Violation(rule, f"{what} (`{m.group(0)}`)"))
+    return out
+
+
 def req_tags(text: str) -> set[str]:
     """REQ ids mentioned in comments of a source (the trace tags `// REQ-xxx`)."""
     return set(_REQ.findall(text))

@@ -45,7 +45,7 @@ def _handoff(ops, ids: str) -> str:
     from datetime import datetime
 
     from q3tui import flows
-    from q3tui.flows.fpga.lib.plan import PLAN_JSON, handoff_text
+    from q3tui.flows.fpga.lib.plan import PLAN_JSON, handoff_text, modules_of
     from q3tui.flows.rtl.lib import children
     from q3tui.pipeline.engine import Engine, EngineError
 
@@ -68,7 +68,7 @@ def _handoff(ops, ids: str) -> str:
     other = Engine(ops.project, flow=owner)
     sent, refused = [], []
     for f in todo:
-        if f.get("target") == "rtl" and (why := refuse_child(f, f.get("module") or "", registry)):
+        if f.get("target") == "rtl" and (why := next((w for m in modules_of(f) if (w := refuse_child(f, m, registry))), None)):
             refused.append(why)
             continue
         target, text = handoff_text(f, plan.get("part") or "", str(step.options.get("goal") or ""))

@@ -587,6 +587,21 @@ def test_two_failures_with_one_cause_make_one_request_per_module(smoke_proj):
     assert eng.state.feedback["rtl"] == ["[rtl:m] From the smoke test (S2, S4): adds 2 add 1 | never wraps add 1"]
 
 
+def test_fr13_d_a_smoke_fix_that_needs_another_modules_port_goes_to_each_module(smoke_proj):
+    """FR-13 D2 (the smoke triage shares the verdict): `also` names the other modules the fix needs; each gets the request, told it spans them."""
+    root, eng, fake = smoke_proj
+    (root / "src" / "rtl" / "m.sv").write_text("module m; // RTL_BUG\nendmodule\n")
+    (root / "src" / "rtl" / "n.sv").write_text("module n;\nendmodule\n")
+    fake.answers["smoke_triage"] = lambda s: SmokeTriage(verdicts=[Verdict(id="S2", verdict="rtl_bug", module="m", also=["n", "ghost"], summary="o_y late",
+                                                                          request="take n's new o_early into m")])
+    _run(eng, "smoke")
+    assert sorted(eng.state.feedback["rtl"]) == [
+        "[rtl:m] From the smoke test (S2): o_y late take n's new o_early into m This fix spans m, n: make m's part of it (each of them gets this request; "
+        "the ports between them change as it says).",
+        "[rtl:n] From the smoke test (S2): o_y late take n's new o_early into m This fix spans m, n: make n's part of it (each of them gets this request; "
+        "the ports between them change as it says)."]
+
+
 def test_a_testbench_bug_comes_back_to_the_writer(smoke_proj):
     root, eng, fake = smoke_proj
     fake.tb_bug = True

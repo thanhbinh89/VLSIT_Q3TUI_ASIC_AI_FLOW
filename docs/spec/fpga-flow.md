@@ -205,6 +205,19 @@ module list, and what earlier rounds tried, and returns a `PpaPlan`: an analysis
 module, `spec`: the target cannot be met by RTL changes), the change, its evidence in the report, the expected effect and the risk.
 Fixes naming an unknown module are dropped. It writes no RTL.
 
+**Within the project's RTL rules** (FR-13 D1). The stage gets the rule files the owner flow's `rtl` step writes the RTL by (that step's
+`rules` option with `pipeline.step_options.rtl` on top, your `config/rtl_rules.md` in front: `rules.owner_rules`), first in its task, and
+is told that a construct they forbid is no fix. Before a fix is offered, code checks its change against the rule profile
+(`rules_check.proposal_problems`: signed data, `$signed` casts and signed literals where the rules ask for unsigned vectors — P22, TYP-01 —,
+casex / casez, `` `define ``, testbench-only tasks, as the profile forbids them). A fix that names one is asked once more, in the same
+session, to be written within the rules (FX1B venc_tq F26: `$signed` operands, met by an offset-binary change); what still breaks them is
+dropped and listed with the rule (`dropped`). The rule files are not inputs of the step: a rule change does not run it again.
+
+**A fix that spans modules** (FR-13 D2). An RTL fix that needs a change in other modules too (a new port or signal on another module, its
+connection in the parent) names them in `also`; the hand-off scopes its request to each of them (`[rtl:a] [rtl:b] …`, one request per
+module, each told the change spans them), so no module is left to tie a new input to 0. A fix whose `also` names an unknown module is
+dropped; a child project's module refuses the fix, as for `module`.
+
 **Hand-off** (`ppa_handoff`, the Fixes tab's `h` / `H` (they also move the TUI to that flow), `q3tui act ppa_handoff [ids=F1,F2]`, the assistant): each fix goes to the flow that
 owns the RTL and the spec (`options.handoff_flow`, default `rtl`) as a change request of its step: `[rtl:<module>] PPA (<part>): …` for
 `rtl` (the scoped syntax: only that module is regenerated), a plain request for `spec`. That flow's own rules apply when you run it

@@ -75,6 +75,8 @@ class Verdict(BaseModel):
     verdict: Literal["rtl_bug", "tb_bug", "prepare_bug", "spec_issue", "unsure"]
     module: str = Field("", description="rtl_bug: the RTL module to change; tb_bug: `top` when the fix belongs in the testbench's shared top "
                                          "(tb_top.sv: its monitors, checkers, helper tasks every test uses), else empty (the test's own file)")
+    also: list[str] = Field(default_factory=list, description="rtl_bug: the other RTL modules the fix needs (a new port or signal on another module, "
+                                                              "its connection in the parent), each by its file name; empty when it stays in `module`")
     summary: str
     request: str = Field("", description="rtl_bug / tb_bug / prepare_bug: what to change, concretely")
     evidence: str = Field("", description="rtl_bug / tb_bug / prepare_bug: what a run showed (the debug dump's id when you have the debug tools, e.g. D2): the signals, "
@@ -84,6 +86,17 @@ class Verdict(BaseModel):
     options: list[QuestionOption] = Field(default_factory=list, description=(
         "spec_issue / unsure: 2–4 ways to settle it, the one you recommend first. Each label is a complete decision worded as the answer itself "
         "(it is recorded as the user's decision and acted on: what changes, where), never \"the user must decide\" or a list of choices"))
+
+    def spans(self, unit: str, modules) -> list[str]:
+        """The modules an rtl_bug fix changes: `unit` (where it goes), then the others it needs (`also`) that are among `modules` (FR-13 D2)."""
+        return [unit, *dict.fromkeys(m.strip() for m in self.also if m.strip() in modules and m.strip() != unit)]
+
+    @staticmethod
+    def span_note(mods: list[str], unit: str) -> str:
+        """What a module's request says when the fix spans several (each of them gets the request)."""
+        if len(mods) < 2:
+            return ""
+        return f" This fix spans {', '.join(mods)}: make {unit}'s part of it (each of them gets this request; the ports between them change as it says)."
 
     def question(self, what: str, ids: list[str] | None = None) -> Question:
         """The question for the user (`what`: "Test" / "Smoke test"; `ids`: every failure that waits for the same decision): the options as its pick

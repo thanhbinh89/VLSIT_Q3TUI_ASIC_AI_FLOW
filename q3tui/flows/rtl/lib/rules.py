@@ -19,3 +19,35 @@ def stack(project, defaults: list[str]) -> list[str]:
     `defaults` (`options.rules`)."""
     mine = [project.rel(user_file(project))] if project is not None and user_file(project).is_file() else []
     return [*mine, *[d for d in defaults if d not in mine]]
+
+
+DEFAULT = "rtl_rule_default.md"  # the rtl step's own default (`rtl/md/skill.md` options.rules)
+
+
+def owner_rules(project, flow_ref: str = "rtl") -> tuple[list[str], dict]:
+    """(rule file names, first wins; the naming overrides) the RTL is written by: the `rules` / `naming` options of the `rtl` step of the flow
+    that owns it (`flow_ref`, with `pipeline.step_options.rtl` on top), your `config/rtl_rules.md` in front — for the stages of other flows that
+    propose RTL changes (FR-13 D1: the fpga flow's ppa_optimize, the dv flow's simulation triage)."""
+    opts: dict = {}
+    try:
+        from q3tui import flows
+
+        spec = flows.load_flow(flow_ref, project.root).spec("rtl")
+        opts = dict(spec.options) if spec is not None else {}
+    except Exception:  # noqa: BLE001 — a flow that cannot be read: the defaults
+        opts = {}
+    opts.update(project.cfg.pipeline.step_options.get("rtl") or {})
+    return stack(project, list(opts.get("rules") or [DEFAULT])), dict(opts.get("naming") or {})
+
+
+def files(project, names: list[str]) -> list[Path]:
+    """The rule files on disk, first wins: a project path, else the shipped file of that name (as the rtl step reads them)."""
+    from q3tui.flows.spec.lib.base import rule_dirs
+
+    out = []
+    for n in names:
+        for cand in [project.root / n, *[d / n for d in rule_dirs()]]:
+            if cand.is_file():
+                out.append(cand)
+                break
+    return out

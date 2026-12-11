@@ -1156,6 +1156,24 @@ def test_fr13_b_an_rtl_fix_handed_over_again_before_it_was_applied_is_one_try(tm
     assert "keeps failing" in eng.by_name["simulate"].question_list(eng)[0]["question"]
 
 
+def test_fr13_d_the_triage_reads_the_rules_and_an_rtl_fix_goes_to_every_module_it_needs(tmp_path, tools_dir, llm):
+    """D1: the triage is given the project's RTL rule files to read (the shipped one readable), and a request naming a construct they forbid
+    tells the rtl step to make the fix within them. D2: a fix that needs another module's new port names it (`also`): each module gets it."""
+    from q3tui import flows
+
+    eng = failing(tmp_path, tools_dir, llm, [{"id": "TC-002", "verdict": "rtl_bug", "module": "leaf_b", "also": ["leaf_a", "ghost"],
+                                              "summary": "b is late", "request": "take a's new o_early output into b and use `$signed(o_early)`"}])
+    with pytest.raises(StepFailed, match="handed to the rtl flow"):
+        run_step(eng, "simulate")
+    (stage,) = [c for c in llm.calls if c.name == "dv_triage"]
+    assert "## The project's RTL rules" in stage.prompt and "rtl_rule_default.md" in stage.prompt and "names those modules in `also`" in stage.prompt
+    shipped = Path(next(w for w in stage.prompt.split() if w.rstrip(",").endswith("rtl_rule_default.md")).rstrip(","))
+    assert shipped.is_file() and any(Path(d).resolve() == shipped.parent.resolve() for d in stage.add_dirs)
+    reqs = Engine(Project.open(tmp_path), flow=flows.load_flow("rtl")).state.feedback["rtl"]
+    assert sorted(r.split("]")[0] + "]" for r in reqs) == ["[rtl:leaf_a]", "[rtl:leaf_b]"]              # (the unknown module is left out)
+    assert all("This fix spans leaf_b, leaf_a" in r and "which the project's RTL rules forbid: make the fix within them" in r for r in reqs)
+
+
 def test_a_fix_loop_under_auto_answer_does_not_approve_a_step_that_went_pending(tmp_path, tools_dir, llm):
     eng = failing(tmp_path, tools_dir, llm, [{"id": "TC-002", "verdict": "tb_bug", "summary": "wrong value", "request": "use the spec's value"},
                                              {"id": "TC-002", "verdict": "rtl_bug", "module": "leaf_b", "summary": "b late", "request": "register b"},
