@@ -18,6 +18,22 @@
   its object only as `SeqElement` (`INTEGRITY_ASYNCRESET_COMBO_MUX`) is waived with `-filter {SeqElement == "<element>"}`, else by
   its message when that is plain text (a `SETUP_*` without objects too), instead of becoming a question. Waiver scripts of other
   violations are unchanged. docs/spec/sanity-flow.md "How a waiver names its violations".
+- Combinational loops (FR-13 A, `q3tui design parse`, `comb_loops`): inside one procedural block a read after an assignment reads the
+  value just assigned, so `a = reg; b = a; a = a & b;`, carry-save chains and compressor trees written level by level, and a struct
+  written field by field close no loop. A variable read before it is assigned and fed back through another variable is still a loop,
+  as are loops through other blocks, assigns and instances; a loop's path keeps the block's variable it goes through.
+  docs/spec/architecture.md "Combinational loops".
+- dv fix loop (FR-13 B): the RTL fix a simulation hands over comes before the next simulation; a round whose RTL fix this run does not
+  apply (not unattended, or stalled) no longer simulates again for its tb / prepare fixes alone: they wait and are taken with the new
+  RTL. An RTL fix handed over again before it was applied counts as one try. docs/spec/dv-flow.md (the `rtl_bug` row).
+- `simulate` and the RTL (FR-13 C): the DUT's files are inputs of `simulate`, so an RTL change makes it out of date and the dv flow is
+  not marked passed until it ran on the new RTL. A simulation recorded before (testbench files only) is kept while the RTL is the one it
+  ran on (`tb` up to date and run before it, else the history's version at its start): the upgrade makes nothing stale that ran on the
+  RTL as it is. docs/spec/dv-flow.md, pipeline.md.
+- RTL rules and multi-module fixes (FR-13 D): `ppa_optimize` gets the owner rtl step's rule files, and a fix naming a construct they
+  forbid (`$signed` under TYP-01, …) is asked once more to be written within them, else dropped; the dv triage reads the rule files
+  before an RTL fix. A PPA fix and a triage verdict (dv, smoke) name every module the change needs (`also`): each gets the request.
+  docs/spec/fpga-flow.md "PPA optimization", dv-flow.md, rtl-flow.md.
 
 ## 0.1.0 — 2026-10 (Beta)
 
