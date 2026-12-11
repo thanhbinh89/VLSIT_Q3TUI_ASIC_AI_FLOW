@@ -189,6 +189,16 @@ class StepDef:
         """Files this step produced (or that the user provided in its place)."""
         return []
 
+    def inputs_before(self, engine: "Engine") -> list[Path] | None:
+        """The inputs as an earlier Q3TUI hashed them, when a later one added some (None: they did not change). A done result recorded with
+        the hash of those is taken as made from the inputs of now when `kept_on_upgrade` says it still holds for the files added; else it
+        is stale (engine `_upgrade_records`)."""
+        return None
+
+    def kept_on_upgrade(self, engine: "Engine", rec) -> bool:
+        """A done result recorded with the hash of `inputs_before` (`rec`: its StepRecord) still holds for the inputs added since."""
+        return False
+
     def existing_user_outputs(self, engine: "Engine") -> bool:
         """True when this step's outputs exist without Q3TUI having generated them."""
         return False

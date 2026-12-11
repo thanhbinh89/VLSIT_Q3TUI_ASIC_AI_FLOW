@@ -204,6 +204,14 @@ def mark(project, flow: str) -> str | None:
     return _ref(project, PASSED + flow) if exists(project) else None
 
 
+def version_at(project, when: str) -> str | None:
+    """The version that was the project's last one at `when` (an ISO time, as Q3TUI records them: local, to the second, inclusive); None: no
+    version that old, or no history. It reads the history and never writes it."""
+    if not exists(project):
+        return None
+    return _git(project, "rev-list", "-1", f"--before={when}", MAIN).strip() or None
+
+
 def changed_since(project, rev: str, paths: list[str]) -> list[str]:
     """The files of `paths` (relative to the project root) whose content in the project folder now differs from version `rev`, whether or
     not a version was recorded since (the work tree, not the last version: what was edited after `rev`). No paths: none (git would take

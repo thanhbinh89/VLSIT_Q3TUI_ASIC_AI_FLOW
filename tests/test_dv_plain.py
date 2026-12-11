@@ -1231,6 +1231,80 @@ def test_simulate_compiles_again_when_the_simv_is_older_than_the_rtl(tmp_path, t
 
 # -- a failing test whose program is wrong goes to prepare ---------------------------------------------------------------------------------------------------------
 
+def test_fr13_c_an_rtl_change_after_the_flow_passed_makes_simulate_stale_and_no_pass_is_recorded_without_it(tmp_path, tools_dir, llm):
+    """FX1B venc_tq dv_run7 (and timer): the RTL changed, `--only tb` kept the testbench as it was, `simulate` stayed "done" and the flow was marked
+    passed with the tests of the old RTL. The DUT is an input of simulate now (C1), so no pass is recorded until it ran on the new RTL (C2)."""
+    from q3tui.core import history
+
+    eng = make_engine(tmp_path, tools_dir)
+    eng.project.cfg.pipeline.auto_approve = True
+    run_all(eng)
+    assert anyio.run(lambda: eng.run()) == "complete"
+    passed = history.mark(eng.project, "t")
+    assert passed and eng.evaluate(eng.by_name["simulate"]).status == "done"
+    sim = eng.by_name["simulate"]
+    assert {eng._key(p) for p in sim.dut_files(eng)} >= {"src/rtl/leaf_b.sv", "src/rtl/filelist.f"}
+    leaf = tmp_path / "src/rtl/leaf_b.sv"
+    leaf.write_text(leaf.read_text() + "// PPA fix from the rtl flow\n")
+    eng2 = Engine(Project.open(tmp_path))
+    eng2.project.cfg.pipeline.auto_approve = True
+    assert eng2.evaluate(eng2.by_name["simulate"]).status == "stale"
+    assert anyio.run(lambda: eng2.run(only="tb")) == "complete"                # (the testbench is kept as it was: compiled again only)
+    assert eng2.evaluate(eng2.by_name["simulate"]).status == "stale" and history.mark(eng2.project, "t") == passed
+    n = sum(1 for e in run_events(tmp_path) if e["kind"] == "step_started" and e["step"] == "simulate")
+    assert anyio.run(lambda: eng2.run()) == "complete"                           # the next run simulates the new RTL, then the flow passes
+    assert sum(1 for e in run_events(tmp_path) if e["kind"] == "step_started" and e["step"] == "simulate") == n + 1
+    assert history.mark(eng2.project, "t") not in (None, passed)
+
+
+def test_fr13_c_a_simulation_recorded_before_the_rtl_was_its_input_is_kept_while_the_rtl_is_the_one_it_ran_on(tmp_path, tools_dir, llm):
+    """The upgrade: a done simulate recorded with the testbench's files only (an earlier Q3TUI) stays done while the DUT is the one it ran on —
+    nothing goes stale for the upgrade, also when a checkout rewrote the files' times — and is stale once the RTL differs (C2). The evidence:
+    tb (the same RTL, by content) up to date and run before the simulation; else the history's version at the simulation's start; else the
+    files' times."""
+    import os
+    import shutil
+    import time
+
+    eng = make_engine(tmp_path, tools_dir)
+    run_all(eng)
+    run_step(eng, "simulate")
+    sim = eng.by_name["simulate"]
+    leaf = tmp_path / "src/rtl/leaf_b.sv"
+    eng.state.steps["simulate"].inputs_hash = eng.inputs_hash(sim, inputs=sim.inputs_before(eng))
+    eng.save()
+    old = json.loads((tmp_path / ".q3tui/pipeline.json").read_text())["steps"]["simulate"]["inputs_hash"]
+
+    def status() -> str:
+        e = Engine(Project.open(tmp_path))
+        return e.evaluate(e.by_name["simulate"]).status
+
+    os.utime(leaf, None)                                                          # (a checkout: the same text, written now)
+    eng2 = Engine(Project.open(tmp_path))
+    assert eng2.evaluate(eng2.by_name["simulate"]).status == "done"
+    eng2.save()                                                                   # (taken as read: not written over pipeline.json)
+    assert json.loads((tmp_path / ".q3tui/pipeline.json").read_text())["steps"]["simulate"]["inputs_hash"] == old
+    text = leaf.read_text()
+    leaf.write_text(text + "// changed after the simulation\n")
+    assert status() == "stale"
+    leaf.write_text(text)
+    assert status() == "done"
+    # FX1B venc_tq dv_run7: tb ran after the simulation (on a changed RTL): tb is no evidence; the history's version at the simulation's start is
+    state = json.loads((tmp_path / ".q3tui/pipeline.json").read_text())
+    state["steps"]["tb"]["finished"] = "2999-01-01T00:00:00"
+    (tmp_path / ".q3tui/pipeline.json").write_text(json.dumps(state))
+    assert status() == "done"
+    leaf.write_text(text + "// a PPA change, tb ran on it\n")
+    assert status() == "stale"
+    leaf.write_text(text)
+    shutil.rmtree(tmp_path / ".q3tui/history")                                    # no history either: the files' times
+    assert status() == "stale"
+    past = time.time() - 3600
+    for p in sim.dut_files(eng):
+        os.utime(p, (past, past))
+    assert status() == "done"
+
+
 def test_a_prepare_bug_goes_to_prepare_scoped_to_the_test_and_simulate_runs_again_after_it(tmp_path, tools_dir, llm, riscv):
     """rv32iv_sm: the MNIST firmware used vmv.s.x at SEW=8 as a 32-bit move; the triage could only call it a tb_bug, and tb cannot change src/sw."""
     llm.vlsit_triage_verdicts = [{"id": "TC-002", "verdict": "prepare_bug", "summary": "the program uses vmv.s.x at SEW=8 as a 32-bit move",

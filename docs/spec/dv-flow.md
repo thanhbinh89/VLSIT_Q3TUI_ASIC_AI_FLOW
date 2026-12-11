@@ -224,6 +224,15 @@ in the last phase of `tb`; a spec / RTL difference is reported as a conformance 
   from (`build/sim/tb/compiled.json`: the hash of the RTL filelist's files and of `src/tb/`); `simulate` compiles again first when they changed since (an RTL changed by
   hand, or no stamp), and fails ("run step tb") when that compile fails. On rv32iv_sm `tb` stayed "up to date" after the rtl flow's fix, and ten rounds ran a simv older
   than the fix.
+- **The tests ran on the RTL as it is now** (FR-13 C). The DUT is an input of `simulate` too (`SimulateStep.dut_files`: plain, the files of `src/rtl/filelist.f` and that
+  file; UVM, the RTL folder of the integration): a changed RTL makes `simulate` stale even when `tb` keeps the testbench as it was, and the flow is not marked
+  passed (`passed/dv`) until `simulate` ran on it (FX1B venc_tq: `--only tb` after a PPA change of the RTL marked the flow passed with the tests of the old RTL). A
+  simulation recorded by a Q3TUI from before (its hash of the testbench's files only, `inputs_before`) is kept while the DUT is the one it ran on, by the first
+  evidence there is: `tb`, which takes the same RTL (by content), is up to date and the simulation ran after its last run; else the DUT's files have the content
+  they had in the version of the project's history ([history.md](history.md)) current when the simulation started (`started` of `schemas/dv_test_results.json`, at
+  the latest when it was recorded: `history.version_at`, `changed_since`); else, without a history, no DUT file was written after it started. Otherwise it is
+  stale (FX1B's dv_run7 pattern: `tb` ran on the changed RTL after the simulation). The upgrade makes nothing stale that ran on the RTL as it is — a checkout
+  that only rewrote the files' times included (pipeline.md "Inputs added by a later Q3TUI").
 - Tool roles (`config/tools.json`, see [flows.md](flows.md) "Tools"): plain: `sim` (compile `tb_top` with the RTL; its log is read by the `parse` of the role) and `run` (run the simv with `+TC={tc}`); UVM: `sim_uvm` (compile with the VIP and the RTL) and `run_uvm` (run one UVM test): VCS; `prepare`: `sw_build` (make), `riscv_gcc`, `iss` (Spike), see above. `q3tui tools init`
   writes templates. Tests that need real VCS are skipped unless it is set up (`Q3TUI_VCS_MODULE`).
 
