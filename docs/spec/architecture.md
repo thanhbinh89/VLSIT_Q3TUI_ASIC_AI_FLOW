@@ -55,3 +55,20 @@ passed. Details: [flows.md](flows.md) "Tools by role".
 The older vendor adapters (`q3tui.eda`: `slang`, VCS) remain underneath: `q3tui design
 check` uses them, and `tools.syntax` / `simulator` / `lint` / `debug` in `q3tui.yaml`
 bind them.
+
+## Combinational loops (`q3tui design parse`)
+
+`q3tui/hdl/loops.py` finds zero-delay loops statically on the elaborated design (pyslang); `design parse --json` lists them as
+`comb_loops`: `{signals: [hierarchical path, …], where: [[file, line], …]}`, one entry per set of signals that feed each other (all
+of them, none dropped), `where` the place of the logic closing each edge, in the order of `signals`. The graph is per signal over the
+flattened hierarchy: continuous assigns, port connections, net initializers and combinational procedural blocks (`always_comb`,
+`always @*`); registers break it, a signal feeding only itself is left out (the other bits of one vector).
+
+Inside one procedural block the variables are followed in statement order (FR-13 A): every assignment gives its variable a new
+value, made of the values from **before** the block that it reads (through the assignments before it on its path), merged over
+`if` / `case`, iterated over a loop body until it stops growing, `break` / `continue` included; a struct written field by field
+keeps one value per field. The block's outputs get edges only from those values before the block. So `a = reg; b = a; a = a & b;`,
+a carry-save chain (`carry = {maj, 1'b0}` term after term) and a compressor tree (`lv = nx` level after level) close no loop. A
+variable read **before** it is assigned in the block and fed back into itself through another variable (`y = a; a = c & y;`, or a
+loop whose first round reads what only a later round assigns) is a loop, latch-like, reported through that variable; so are loops
+through other blocks, assigns and instances. A loop's path shows the block's variable an edge passes through (`x → t → y`).
