@@ -209,6 +209,7 @@ class Step(RtlFlowStep):
         child_units = children.read_registry(self.rtl_dir(engine))
         own = sorted(modules - set(child_units))  # (a fix for a module the triage did not name rightly goes to one of these: never to a child's)
         start = len(history)  # (this round's entries follow: a fix the rtl step refuses takes its own out again)
+        spans: dict[int, list[str]] = {}  # an RTL fix → the modules it changes, its own first
         for v in verdicts:
             if v.verdict == "rtl_bug" and v.module in child_units:  # a child project's module is read-only here: its owner fixes it, never `rtl`
                 v = children.child_question(v, child_units[v.module])
@@ -224,7 +225,9 @@ class Step(RtlFlowStep):
                     f"Smoke test {v.id} keeps failing ({v.verdict.replace('_', ' ')}{' in ' + unit if unit else ''}, {seen[key] + 1} times): {v.summary} How should it be settled?"),
                     default_assumption="Keep the spec as the reference and change the implementation once more, starting from the evidence."))
             elif v.verdict == "rtl_bug" and fix:
-                by_module.setdefault(unit, []).append(v)
+                spans[id(v)] = v.spans(unit, modules - set(child_units))
+                for m in spans[id(v)]:  # (FR-13 D2: and the other modules the fix needs — a new port, its connection in the parent)
+                    by_module.setdefault(m, []).append(v)
                 history.append({"key": key, "round": rounds + 1})
             elif v.verdict == "tb_bug" and fix:
                 history.append({"key": key, "round": rounds + 1})
@@ -234,7 +237,8 @@ class Step(RtlFlowStep):
             else:
                 by_decision.setdefault(v.decision.strip().lower() or v.id, []).append(v)
         for unit, vs in by_module.items():
-            said = engine.request_change("rtl", scoped("rtl", unit, f"From the smoke test ({', '.join(v.id for v in vs)}): " + " | ".join(f"{v.summary} {v.request}" for v in vs)))
+            said = engine.request_change("rtl", scoped("rtl", unit, f"From the smoke test ({', '.join(v.id for v in vs)}): "
+                                                        + " | ".join(f"{v.summary} {v.request}{Verdict.span_note(spans.get(id(v), []), unit)}" for v in vs)))
             if said.startswith("refused:"):  # (a child project's module: the rtl step said why) never handed back, so no round: a question
                 gone = {f"rtl_bug|{unit}|{v.id}" for v in vs}
                 history[start:] = [h for h in history[start:] if h["key"] not in gone]

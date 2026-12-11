@@ -303,6 +303,12 @@ given to (FR-11).
   leaves it so, and the step's own next run forgets it. Any other change of the file (an
   edit, a run that writes other questions) makes the step out of date as before (FR-11 R7).
 
+- **Inputs added by a later Q3TUI** (`StepDef.inputs_before`, `kept_on_upgrade`; `Engine._upgrade_records`): a step whose
+  inputs grew (FR-13 C: `simulate` and the RTL) says what they were; its done result, recorded with the hash of those, is
+  taken as made from the inputs of now when it still holds for the files added (`simulate`: the RTL is the one it ran on —
+  `tb`, which takes it too, up to date and run before it, else the history's version current when it started), else it is stale. Done on the state as read from pipeline.json, before this process changes
+  anything, so it never writes over a newer record of another process; the step's next run records the new hash.
+
 ## Questions go to the step they belong to
 
 Each artifact has one owner step, so a later step never works around a problem in an

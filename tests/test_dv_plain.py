@@ -1105,6 +1105,75 @@ def test_without_an_unattended_run_an_rtl_fix_waits_for_you_to_run_the_owner_flo
     assert any("run it (q3tui --flow owner run)" in e["message"] for e in ev if e["kind"] == "error")
 
 
+TB_AND_RTL_BUG = [{"id": "TC-002", "verdict": "tb_bug", "summary": "the check samples a cycle early", "request": "sample after the edge"},
+                  {"id": "TC-002", "verdict": "rtl_bug", "module": "leaf_b", "summary": "b late", "request": "register b"}]
+
+
+def test_fr13_b_a_round_with_a_tb_fix_and_an_rtl_fix_runs_the_owner_flow_before_the_next_simulation(tmp_path, tools_dir, llm):
+    """FX1B venc_tq dv_run6: one simulate round handed a fix to tb and one to the rtl flow; the loop must not simulate the RTL the triage found
+    wrong again: the owner flow first, then tb, then simulate once."""
+    failing(tmp_path, tools_dir, llm, TB_AND_RTL_BUG)
+    eng = owner_flow(tmp_path)
+    eng.project.cfg.pipeline.auto_approve = True
+    anyio.run(lambda: eng.run())
+    ev = run_events(tmp_path)
+    started = [e["step"] for e in ev if e["kind"] == "step_started"]
+    assert started == ["tb", "simulate", "rtl", "tb", "simulate"]           # (the owner's rtl, then tb with its fix, then one simulation)
+    assert llm.vlsit_triage_calls == 2
+    # the second round: the fake RTL step left leaf_b as it was (stalled), so the loop stops — without a third simulation for the tb fix alone
+    errors = [e["message"] for e in ev if e["kind"] == "error"]
+    assert any("the RTL did not change after the owner flow ran" in m and "The tb fix(es) of this round wait in their change requests" in m for m in errors)
+    after = Engine(Project.open(tmp_path))
+    assert after.state.feedback.get("tb") and not after.state.step_meta["simulate"].get("loop")
+
+
+def test_fr13_b_an_rtl_fix_this_run_does_not_apply_holds_the_tb_fix_of_the_same_round(tmp_path, tools_dir, llm):
+    """Not an unattended run: the RTL fix waits for you to run the owner flow, so the tb fix of the same round waits too (taken with the new RTL)."""
+    eng = failing(tmp_path, tools_dir, llm, TB_AND_RTL_BUG)
+    with pytest.raises(StepFailed, match="handed to the rtl flow") as exc:
+        run_step(eng, "simulate")
+    assert "The tb fix(es) of this round wait in their change requests" in str(exc.value)
+    meta = eng.state.step_meta["simulate"]
+    assert not meta.get("loop") and meta["rounds"] == 1                     # (no round on the RTL the triage found wrong)
+    assert [f.split(" From")[0] for f in eng.state.feedback["tb"]] == ["[tb:TC-002]"]
+
+
+def test_fr13_b_an_rtl_fix_handed_over_again_before_it_was_applied_is_one_try(tmp_path, tools_dir, llm):
+    """B2: two rounds simulated before the RTL fix was applied hand it over twice against the same RTL; once the RTL changed, that is one try,
+    not `escalate_after_repeats` (2) of them: the fix goes over again instead of a question."""
+    eng = failing(tmp_path, tools_dir, llm, RTL_BUG)
+    for _ in range(2):
+        with pytest.raises(StepFailed, match="handed to the rtl flow"):
+            run_step(eng, "simulate")
+    leaf = tmp_path / "src/rtl/leaf_b.sv"
+    leaf.write_text(leaf.read_text() + "// changed by the rtl flow\n")      # (the rtl flow applied it)
+    with pytest.raises(StepFailed, match="handed to the rtl flow"):
+        run_step(eng, "simulate")
+    assert not eng.by_name["simulate"].question_list(eng)
+    leaf.write_text(leaf.read_text() + "// and again\n")                     # (a second version of the RTL with the same failure: two tries)
+    with pytest.raises(StepFailed, match="need your decision"):
+        run_step(eng, "simulate")
+    assert "keeps failing" in eng.by_name["simulate"].question_list(eng)[0]["question"]
+
+
+def test_fr13_d_the_triage_reads_the_rules_and_an_rtl_fix_goes_to_every_module_it_needs(tmp_path, tools_dir, llm):
+    """D1: the triage is given the project's RTL rule files to read (the shipped one readable), and a request naming a construct they forbid
+    tells the rtl step to make the fix within them. D2: a fix that needs another module's new port names it (`also`): each module gets it."""
+    from q3tui import flows
+
+    eng = failing(tmp_path, tools_dir, llm, [{"id": "TC-002", "verdict": "rtl_bug", "module": "leaf_b", "also": ["leaf_a", "ghost"],
+                                              "summary": "b is late", "request": "take a's new o_early output into b and use `$signed(o_early)`"}])
+    with pytest.raises(StepFailed, match="handed to the rtl flow"):
+        run_step(eng, "simulate")
+    (stage,) = [c for c in llm.calls if c.name == "dv_triage"]
+    assert "## The project's RTL rules" in stage.prompt and "rtl_rule_default.md" in stage.prompt and "names those modules in `also`" in stage.prompt
+    shipped = Path(next(w for w in stage.prompt.split() if w.rstrip(",").endswith("rtl_rule_default.md")).rstrip(","))
+    assert shipped.is_file() and any(Path(d).resolve() == shipped.parent.resolve() for d in stage.add_dirs)
+    reqs = Engine(Project.open(tmp_path), flow=flows.load_flow("rtl")).state.feedback["rtl"]
+    assert sorted(r.split("]")[0] + "]" for r in reqs) == ["[rtl:leaf_a]", "[rtl:leaf_b]"]              # (the unknown module is left out)
+    assert all("This fix spans leaf_b, leaf_a" in r and "which the project's RTL rules forbid: make the fix within them" in r for r in reqs)
+
+
 def test_a_fix_loop_under_auto_answer_does_not_approve_a_step_that_went_pending(tmp_path, tools_dir, llm):
     eng = failing(tmp_path, tools_dir, llm, [{"id": "TC-002", "verdict": "tb_bug", "summary": "wrong value", "request": "use the spec's value"},
                                              {"id": "TC-002", "verdict": "rtl_bug", "module": "leaf_b", "summary": "b late", "request": "register b"},
@@ -1179,6 +1248,80 @@ def test_simulate_compiles_again_when_the_simv_is_older_than_the_rtl(tmp_path, t
 
 
 # -- a failing test whose program is wrong goes to prepare ---------------------------------------------------------------------------------------------------------
+
+def test_fr13_c_an_rtl_change_after_the_flow_passed_makes_simulate_stale_and_no_pass_is_recorded_without_it(tmp_path, tools_dir, llm):
+    """FX1B venc_tq dv_run7 (and timer): the RTL changed, `--only tb` kept the testbench as it was, `simulate` stayed "done" and the flow was marked
+    passed with the tests of the old RTL. The DUT is an input of simulate now (C1), so no pass is recorded until it ran on the new RTL (C2)."""
+    from q3tui.core import history
+
+    eng = make_engine(tmp_path, tools_dir)
+    eng.project.cfg.pipeline.auto_approve = True
+    run_all(eng)
+    assert anyio.run(lambda: eng.run()) == "complete"
+    passed = history.mark(eng.project, "t")
+    assert passed and eng.evaluate(eng.by_name["simulate"]).status == "done"
+    sim = eng.by_name["simulate"]
+    assert {eng._key(p) for p in sim.dut_files(eng)} >= {"src/rtl/leaf_b.sv", "src/rtl/filelist.f"}
+    leaf = tmp_path / "src/rtl/leaf_b.sv"
+    leaf.write_text(leaf.read_text() + "// PPA fix from the rtl flow\n")
+    eng2 = Engine(Project.open(tmp_path))
+    eng2.project.cfg.pipeline.auto_approve = True
+    assert eng2.evaluate(eng2.by_name["simulate"]).status == "stale"
+    assert anyio.run(lambda: eng2.run(only="tb")) == "complete"                # (the testbench is kept as it was: compiled again only)
+    assert eng2.evaluate(eng2.by_name["simulate"]).status == "stale" and history.mark(eng2.project, "t") == passed
+    n = sum(1 for e in run_events(tmp_path) if e["kind"] == "step_started" and e["step"] == "simulate")
+    assert anyio.run(lambda: eng2.run()) == "complete"                           # the next run simulates the new RTL, then the flow passes
+    assert sum(1 for e in run_events(tmp_path) if e["kind"] == "step_started" and e["step"] == "simulate") == n + 1
+    assert history.mark(eng2.project, "t") not in (None, passed)
+
+
+def test_fr13_c_a_simulation_recorded_before_the_rtl_was_its_input_is_kept_while_the_rtl_is_the_one_it_ran_on(tmp_path, tools_dir, llm):
+    """The upgrade: a done simulate recorded with the testbench's files only (an earlier Q3TUI) stays done while the DUT is the one it ran on —
+    nothing goes stale for the upgrade, also when a checkout rewrote the files' times — and is stale once the RTL differs (C2). The evidence:
+    tb (the same RTL, by content) up to date and run before the simulation; else the history's version at the simulation's start; else the
+    files' times."""
+    import os
+    import shutil
+    import time
+
+    eng = make_engine(tmp_path, tools_dir)
+    run_all(eng)
+    run_step(eng, "simulate")
+    sim = eng.by_name["simulate"]
+    leaf = tmp_path / "src/rtl/leaf_b.sv"
+    eng.state.steps["simulate"].inputs_hash = eng.inputs_hash(sim, inputs=sim.inputs_before(eng))
+    eng.save()
+    old = json.loads((tmp_path / ".q3tui/pipeline.json").read_text())["steps"]["simulate"]["inputs_hash"]
+
+    def status() -> str:
+        e = Engine(Project.open(tmp_path))
+        return e.evaluate(e.by_name["simulate"]).status
+
+    os.utime(leaf, None)                                                          # (a checkout: the same text, written now)
+    eng2 = Engine(Project.open(tmp_path))
+    assert eng2.evaluate(eng2.by_name["simulate"]).status == "done"
+    eng2.save()                                                                   # (taken as read: not written over pipeline.json)
+    assert json.loads((tmp_path / ".q3tui/pipeline.json").read_text())["steps"]["simulate"]["inputs_hash"] == old
+    text = leaf.read_text()
+    leaf.write_text(text + "// changed after the simulation\n")
+    assert status() == "stale"
+    leaf.write_text(text)
+    assert status() == "done"
+    # FX1B venc_tq dv_run7: tb ran after the simulation (on a changed RTL): tb is no evidence; the history's version at the simulation's start is
+    state = json.loads((tmp_path / ".q3tui/pipeline.json").read_text())
+    state["steps"]["tb"]["finished"] = "2999-01-01T00:00:00"
+    (tmp_path / ".q3tui/pipeline.json").write_text(json.dumps(state))
+    assert status() == "done"
+    leaf.write_text(text + "// a PPA change, tb ran on it\n")
+    assert status() == "stale"
+    leaf.write_text(text)
+    shutil.rmtree(tmp_path / ".q3tui/history")                                    # no history either: the files' times
+    assert status() == "stale"
+    past = time.time() - 3600
+    for p in sim.dut_files(eng):
+        os.utime(p, (past, past))
+    assert status() == "done"
+
 
 def test_a_prepare_bug_goes_to_prepare_scoped_to_the_test_and_simulate_runs_again_after_it(tmp_path, tools_dir, llm, riscv):
     """rv32iv_sm: the MNIST firmware used vmv.s.x at SEW=8 as a 32-bit move; the triage could only call it a tb_bug, and tb cannot change src/sw."""

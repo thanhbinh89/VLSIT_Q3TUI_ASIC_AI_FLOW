@@ -174,6 +174,7 @@ class Engine:
         self.by_name = {s.name: s for s in self.steps}
         self.state_path = project.state_dir / "pipeline.json"
         self.state = PipelineState.load(self.state_path)
+        self._upgrade_records()
         self._base = self.state.model_dump(mode="json")  # (the state as last synced with pipeline.json: what this process changed is the difference)
         self._running: set[str] = set()  # steps executing right now (0 or 1; `running_steps` lists them all)
         from q3tui.core.stats import StatsRecorder
@@ -330,7 +331,27 @@ class Engine:
 
     def reload(self) -> None:
         self.state = PipelineState.load(self.state_path)
+        self._upgrade_records()
         self._base = self.state.model_dump(mode="json")
+
+    def _upgrade_records(self) -> None:
+        """A step whose inputs grew in a later Q3TUI (`StepDef.inputs_before`): its done result, recorded with the hash of the inputs it had, is
+        taken as made from the inputs of now when it still holds for the files added (`kept_on_upgrade`), else it is stale (FR-13 C: simulate and
+        the RTL). Done on the state as read, before this process changes anything: it is what pipeline.json says, never written over a newer
+        record of another process; the step's next run records the new hash."""
+        for step in self.steps:
+            rec = self.state.steps.get(step.name)
+            if rec is None or rec.status != "done" or rec.origin == "user" or not rec.inputs_hash:
+                continue
+            try:
+                before = step.inputs_before(self)
+                if before is None:
+                    continue
+                now = self.inputs_hash(step)
+                if rec.inputs_hash != now and rec.inputs_hash == self.inputs_hash(step, inputs=before) and step.kept_on_upgrade(self, rec):
+                    rec.inputs_hash = now
+            except Exception:  # noqa: BLE001 — a step whose files cannot be listed now: left as recorded (stale)
+                continue
 
     def step(self, name: str) -> StepDef:
         if name not in self.by_name:
@@ -358,10 +379,12 @@ class Engine:
         finally:
             self.state.feedback[step.name] = saved
 
-    def inputs_hash(self, step: StepDef, files: dict[str, str] | None = None) -> str:
+    def inputs_hash(self, step: StepDef, files: dict[str, str] | None = None, inputs: list[Path] | None = None) -> str:
+        """The hash of what the step's result is made from. `inputs`: those files instead of the step's inputs (`inputs_before`)."""
+        ins = step.inputs(self) if inputs is None else inputs
         data = {
-            "files": self._as_seen(step.name, self._hash_files(step.inputs(self))) if files is None else files,
-            "missing": sorted(self._key(f) for f in step.inputs(self) if not f.is_file()),
+            "files": self._as_seen(step.name, self._hash_files(ins)) if files is None else files,
+            "missing": sorted(self._key(f) for f in ins if not f.is_file()),
             "feedback": self.state.feedback.get(step.name, []),
         }
         opts = {k: step.options[k] for k in step.hashed_options if step.options.get(k) not in (None, "", [], {})}

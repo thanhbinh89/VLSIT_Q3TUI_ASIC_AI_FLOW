@@ -197,7 +197,7 @@ Independent of the RTL: the writer sees the spec, the requirements and the confi
 design: it fixes its side or asks a `spec_gap` question, it never adapts to the RTL. Result lines: `SMOKE_RESULT <id> PASS|FAIL …`,
 `SMOKE_SUMMARY total=<n> failed=<n>`; no line, a timeout or a mismatching summary is a failure. **Code decides the result**: it compiles and runs
 again after the writer. On a failure a second LLM (skill `smoke-triage`, may read everything) gives a verdict per failing behaviour: `rtl_bug` →
-`[rtl:<module>] …` to `rtl`; `tb_bug` → a change request to `smoke`; `spec_issue` / `unsure` → a blocking question (kind `spec_gap` / `design_choice`).
+`[rtl:<module>] …` to `rtl` (and to each other module the fix needs, `also`: a new port or signal on another module — FR-13 D2); `tb_bug` → a change request to `smoke`; `spec_issue` / `unsure` → a blocking question (kind `spec_gap` / `design_choice`).
 Update, not re-run: the testbench is rewritten only when the spec, the requirements, the parameters or your answers changed (the task says what);
 a changed RTL only compiles and runs again. While a fix handed to `rtl` / `rules` is pending the step waits (`missing_input`), so it never looks at
 RTL that is about to change. **A failing smoke test is never "done"**: when the triage hands nothing over and only produces questions, the step fails and

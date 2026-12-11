@@ -8,9 +8,15 @@ verdict per failure and code dispatches it, the way the rtl flow's smoke test do
   then `simulate` runs again. Bounded by `options.max_rounds` or `pipeline.max_fix_iterations`.
 - `prepare_bug`: the program or data the test loads (src/sw/, the `prepare` step's) is wrong: a change request for `prepare`, scoped to that test (`[prepare:TC-050] …`); the engine
   updates `prepare` (it builds the programs again), then `simulate` runs again. Bounded like the tb fixes. Plain testbench with a `prepare` step only (else a question).
-- `rtl_bug`: a change request for the `rtl` step of the flow that owns the RTL (`handoff_flow` of the tb options, default `rtl`), scoped to the module (`[rtl:<module>] …`). That flow has to run
+- `rtl_bug`: a change request for the `rtl` step of the flow that owns the RTL (`handoff_flow` of the tb options, default `rtl`), scoped to the module (`[rtl:<module>] …`), and to each
+  other module the fix needs (`also`: a new port or signal on another module, its connection in the parent — FR-13 D2; the prompt lists the project's RTL rule files to
+  read before writing the fix, and a request naming a construct they forbid tells the rtl step to make it within them — D1). That flow has to run
   to apply it; the RTL is an input of `tb`, so `tb` and `simulate` then run again on the new RTL. In an unattended run (`engine.unattended_run`) the fix loop runs that flow itself
   (`engine.hand_to_flow`), bounded like the tb fixes; a round after which the RTL did not change, or the failures did not go down, stops it. Otherwise `simulate` stays failed until you run it.
+  The owner flow's fixes always come before the next simulation (FR-13 B1): in a round that also fixes `tb` / `prepare`, the fix loop runs the owner flow first, then
+  those steps, then `simulate` once; when this run does not apply the RTL fix (not unattended, or stalled), it does not simulate again for the tb / prepare fixes
+  alone — they wait in their change requests for the run after the owner flow's. An RTL fix counts toward `escalate_after_repeats` once per version of the RTL it
+  was handed over against (FR-13 B2: handed over again by a round simulated before it was applied, it is still one try).
 - `spec_issue` / `unsure`, or a failure that keeps coming back after its fix was handed over: a blocking question for you (spec_gap / design_choice); nothing is changed.
   The triage gives the ways to settle it (`options`, the recommended one first: the pick list, and the default), and the decision it waits for (`decision`):
   the failures that wait for the same decision are one question. In an unattended run a fix that keeps coming back first gets one wider try instead of the
@@ -39,7 +45,7 @@ from pydantic import BaseModel
 
 from q3tui.core.project import write_json
 from q3tui.flows import skill_sections
-from q3tui.flows.rtl.lib import children, skills as skillmod
+from q3tui.flows.rtl.lib import children, rules, skills as skillmod
 from q3tui.flows.rtl.lib.models import Verdict
 from q3tui.llm.runtime import Stage
 from q3tui.pipeline.base import StepContext, StepFailed
@@ -200,6 +206,9 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     if probe is None and kind == "plain":
         ctx.emit("log", message="simulate: no debug tool (the `wave` role of config/tools.json): the triage judges from the files and logs only")
     skills = skillmod.discover(project.config_dir, DV_FLOW_FILE, ["sim-triage"])  # (the method is a playbook skill: yours in config/skills/ wins, as for the rtl flow's smoke-triage)
+    owner = str(tb_opts.get("handoff_flow") or "rtl")
+    rule_names, naming = rules.owner_rules(project, owner)
+    rule_files = rules.files(project, rule_names)
     block, _ = spec_block(project)
     parts = ["# Task: triage the failing simulation tests", "", "## Specification", block, "",
              "## Requirements", "\n".join(f"- {k}: {v}" for k, v in reqs.items()) or "(none)", "",
@@ -208,6 +217,7 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
              *_generated_block(rtl_dir, cfg),
              *_child_block(rtl_dir),
              *_since_pass_block(since, project.rel(rtl_dir)),
+             *_rules_block(project, rule_files),
              "## Already handed over in earlier rounds (do not ask for the same again: say if it did not work, and why)",
              "\n".join(f"- {h['key']}" + (" (the wider try)" if h.get("widened") else "") + (f": {h['req'][:200]}" if h.get("req") else "") for h in history[-10:])
              or "(nothing yet)", "", "## The failing tests (ground truth)"]
@@ -217,7 +227,9 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     if probe is not None:
         parts += [DEBUG_RUNS, ""]
     parts.append(skillmod.index(skills, project.root))
-    stage = Stage(name="dv_triage", system_prompt=TRIAGE, prompt="\n".join(parts), cwd=project.root, builtin_tools=["Read", "Grep", "Glob"], add_dirs=skillmod.add_dirs(skills), output_model=DvTriage,
+    outside = sorted({str(f.parent) for f in rule_files if not f.resolve().is_relative_to(project.root.resolve())})  # (the shipped rule files: readable)
+    stage = Stage(name="dv_triage", system_prompt=TRIAGE, prompt="\n".join(parts), cwd=project.root, builtin_tools=["Read", "Grep", "Glob"],
+                  add_dirs=[*skillmod.add_dirs(skills), *(d for d in outside if d not in skillmod.add_dirs(skills))], output_model=DvTriage,
                   deny_dirs=[project.model_dir, project.arch_dir, project.src_dir / "sva"], max_turns=ctx.cfg.tb.max_turns,
                   sdk_tools=probe.sdk_tools() if probe is not None else [])
     try:
@@ -242,11 +254,17 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     by_module: dict[str, list[Verdict]] = {}
     by_decision: dict[str, list[Verdict]] = {}  # (failures that wait for the same decision: one question)
     seen: dict[str, int] = {}
+    tried: dict[str, set] = {}  # rtl_bug key → the versions of the RTL it was handed over against
     for h in history:  # (an RTL fix counts once the RTL changed after it: one handed over and never applied was not tried)
-        if not h["key"].startswith("rtl_bug|") or h.get("rtl") not in (None, now_rtl):
+        if not h["key"].startswith("rtl_bug|"):
             seen[h["key"]] = seen.get(h["key"], 0) + 1
+        elif h.get("rtl") not in (None, now_rtl):
+            tried.setdefault(h["key"], set()).add(h["rtl"])
+    # (… and once per version of the RTL: the same fix handed over again by a round simulated before it was applied is one try, FR-13 B2)
+    seen.update({k: len(v) for k, v in tried.items()})
     report = {"round": rounds + 1, "failures": failures, "verdicts": [], **({"debug_runs": probe.runs} if probe is not None else {})}
     wider: dict[str, str] = {}  # rtl unit → what the earlier tries were (the wider try of a fix that keeps coming back)
+    spans: dict[int, list[str]] = {}  # an RTL fix → the modules it changes, its own first (FR-13 D2)
     for v in verdicts:
         if v.verdict == "rtl_bug" and v.module in children_here:  # (read-only here: the child's own flows fix it, so it is a question, not a change request)
             v = children.child_question(v, children_here[v.module])
@@ -270,6 +288,9 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
                 default_assumption="Keep the spec as the reference and change the implementation once more, starting from the evidence."))
         elif v.verdict == "rtl_bug" and v.request.strip():
             by_module.setdefault(unit, []).append(v)
+            spans[id(v)] = v.spans(unit, modules)
+            for m in spans[id(v)][1:]:  # (FR-13 D2: the other modules the fix needs — a new port, its connection in the parent — get it too)
+                by_module.setdefault(m, []).append(v)
             history.append({"key": key, "round": rounds + 1, "rtl": now_rtl, "req": v.request.strip(), **({"widened": True} if widen else {})})
             if widen:
                 wider[unit] = more
@@ -305,9 +326,12 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     handed: list[str] = []
     refused: dict[str, list[Verdict]] = {}  # (fixes the owner flow's rtl step refused — a child project's module — as questions, by decision)
     gone: set[str] = set()  # (their history keys: what was refused was never handed over)
-    owner = str(tb_opts.get("handoff_flow") or "rtl")
+    from q3tui.flows.rtl.lib import rules_check
+
+    profile = rules_check.profile_for(rule_names, naming)
     for unit, vs in by_module.items():
-        text = scoped("rtl", unit, f"From the simulation of the testbench ({', '.join(v.id for v in vs)}): " + " | ".join(f"{v.summary} {v.request}{_evidence(v)}" for v in vs)
+        text = scoped("rtl", unit, f"From the simulation of the testbench ({', '.join(v.id for v in vs)}): "
+                      + " | ".join(f"{v.summary} {v.request}{_evidence(v)}{Verdict.span_note(spans.get(id(v), []), unit)}{_rules_note(v.request, profile)}" for v in vs)
                       + _module_since_pass(project, since, next((p for p in rtl if p.stem == unit), None), [v.id for v in vs]) + wider.get(unit, ""))
         owner, answer = _hand_to_rtl_flow(ctx, owner, text)
         if answer.startswith("refused:"):  # (its warning went to the other flow's engine, which nobody watches: said here)
@@ -333,16 +357,21 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
         engine.hand_to_flow(step.name, owner)
         meta["rounds"], meta["flow_round"] = rounds + 1, {"rtl": now_rtl, "failed": len(failures)}
         ctx.emit("log", message=f"simulate: the {owner} flow runs next for {', '.join(handed)}, then tb and simulate again")
-    if to_tb or to_prep or run_owner:
-        if (handed and not run_owner) or asks:
-            said = [("also handed to the RTL flow: " + ", ".join(handed) + (f" ({stalled} after the last {owner} flow run: run it yourself)" if stalled else ""))
-                    if handed and not run_owner else "", f"{len(asks)} question(s) wait for you" if asks else ""]
-            ctx.emit("warning", message="; ".join(x for x in said if x))
+    # an RTL fix this run does not apply (not unattended, or the last owner flow run did not help) holds the loop too: a round of tb / prepare fixes
+    # alone would simulate the RTL the triage just found wrong again (FR-13 B1) — their change requests wait and are taken in the same update
+    waits = bool(handed) and not run_owner
+    if (to_tb or to_prep or run_owner) and not waits:
+        if asks:
+            ctx.emit("warning", message=f"{len(asks)} question(s) wait for you")
         return
     if handed:
+        meta["loop"] = False
         why = f"{stalled} after the {owner} flow ran for the last fixes; " if stalled else ""
+        also = [w for w, n in (("tb", to_tb), ("prepare", to_prep)) if n]
+        held = (f" The {' and '.join(also)} fix(es) of this round wait in their change requests: that run takes them with the new RTL, and simulate runs once on it "
+                "(no round on the RTL the triage found wrong)." if also else "")
         raise StepFailed(f"simulate: RTL bug(s) handed to the {owner} flow ({'; '.join(handed)}): {why}run it (q3tui --flow {owner} run), then this flow again: the RTL is an input of tb, "
-                         f"so tb and simulate run on the new RTL.\n{summary}")
+                         f"so tb and simulate run on the new RTL.{held}" + (f" {len(asks)} question(s) wait for you as well." if asks else "") + f"\n{summary}")
     if not asks:
         raise StepFailed(f"simulate: the triage gave no verdict to act on:\n{summary}")
     meta["rounds"] = rounds + 1  # (a round that only asks counts too: answered with the defaults by an unattended run, it must not go on forever)
@@ -359,6 +388,28 @@ test's program does something other than the spec / ISA says).
 That place decides the verdict, and for an `rtl_bug` the module is the one that place is in. Write in `evidence` the dump's id (D1, …), the signals, the times and the
 values seen against the expected ones. A verdict whose evidence names no dump of this triage hands nothing over. If the runs cannot settle it, answer `unsure`
 and say what is missing."""
+
+
+def _rules_block(project, files: list[Path]) -> list[str]:
+    """The prompt's part on the project's RTL rules: the files to read before writing an RTL fix (FR-13 D1)."""
+    if not files:
+        return []
+    return ["## The project's RTL rules (the rtl step writes every RTL fix by them, the first file wins)",
+            "Read them before you write an `rtl_bug` request: a fix they forbid cannot be made as written (signed data where they ask for unsigned "
+            "vectors, …). A fix that needs a new port or signal on another module, or its connection in the parent, names those modules in `also`: "
+            "the rtl step changes only the modules it is told to. Files: " + ", ".join(project.rel(f) if f.resolve().is_relative_to(project.root.resolve())
+                                                                                         else str(f) for f in files), ""]
+
+
+def _rules_note(request: str, profile) -> str:
+    """A request that names constructs the project's RTL rules forbid (FR-13 D1): the rtl step is told to make the fix within them."""
+    from q3tui.flows.rtl.lib import rules_check
+
+    found = rules_check.proposal_problems(request, profile)
+    if not found:
+        return ""
+    return (" (Q3TUI: this request names " + "; ".join(f"{v.message} [{v.rule}]" for v in found)
+            + ", which the project's RTL rules forbid: make the fix within them.)")
 
 
 def _evidence(v: Verdict) -> str:

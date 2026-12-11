@@ -66,11 +66,30 @@ class Step(FpgaStep):
             return []
         return [f"{q['question']} → {q['answer']}" for q in rep.question_list(engine) if q.get("answer")]
 
+    def owner_rules(self, engine) -> tuple[list[str], dict]:
+        """The rule files the owner flow's rtl step writes the RTL by (first wins), and its naming overrides (FR-13 D1)."""
+        from q3tui.flows.rtl.lib import rules
+
+        return rules.owner_rules(engine.project, str(self.options.get("handoff_flow") or "rtl"))
+
+    def _rules_block(self, engine) -> list[str]:
+        """The project's RTL rules, as the rtl step has them: a fix is made by them, so one they forbid is no fix (FR-13 D1)."""
+        from q3tui.flows.spec.lib.base import rules_text
+
+        names, _ = self.owner_rules(engine)
+        try:
+            text = rules_text(names, engine.project.root)
+        except FileNotFoundError:
+            return []
+        return ["## The project's RTL rules (the rtl step writes every RTL fix by them, the first file wins: a change they forbid is no fix — write it within them)",
+                text, ""] if text else []
+
     def _prompt(self, engine, ppa: dict, missed: list[str], history: list[dict], modules: list[str],
                 registry: dict[str, dict] | None = None) -> str:
         goal = str(self.options.get("goal") or "")
         decided = self._decisions(engine)
-        lines = ["## Targets missed" if missed else "## Goal (nothing missed: improve the result)",
+        lines = [*self._rules_block(engine),
+                 "## Targets missed" if missed else "## Goal (nothing missed: improve the result)",
                  *(f"- {m}" for m in missed or [goal or "improve PPA"]),
                  *(["\n## Your decisions (settled: the fixes follow them; a decision about the part or the tool is a setting, not a fix)",
                     *(f"- {d}" for d in decided)] if decided else []),
@@ -131,14 +150,62 @@ class Step(FpgaStep):
         stage = Stage(name="ppa_optimize", system_prompt=SYSTEM, prompt=self._prompt(engine, ppa, missed, history, modules, registry),
                       cwd=project.root, builtin_tools=["Read", "Grep", "Glob"], output_model=PpaPlan,
                       deny_dirs=[project.src_dir / "tb", project.src_dir / "sva", project.tb_dir, project.model_dir])
-        out: PpaPlan = (await ctx.llm(stage)).output
+        result = await ctx.llm(stage)
+        out: PpaPlan = await self._within_rules(ctx, stage, result)
         kept, dropped = split_fixes(out.fixes[:5], modules, registry)
+        kept, broken = self._rule_problems(engine, kept)
+        dropped += broken
         fixes = [{"id": f"F{len(history) * 5 + i}", **f.model_dump(), "handed_off": None} for i, f in kept]
         self.write(engine, PLAN_JSON, {**base, "status": "proposed" if fixes else "no_fix", "analysis": out.analysis, "fixes": fixes,
                                        "no_fix_reason": out.no_fix_reason, "dropped": dropped})
         ctx.emit("log", message=f"PPA round {base['iteration']}: {len(fixes)} fix(es) proposed"
                                 + (f" ({'; '.join(dropped)} dropped)" if dropped else "")
                                 + ("; review them, then hand them off (ppa_handoff)" if fixes else f" — {out.no_fix_reason or 'nothing helps'}"))
+
+    def _problems(self, engine, fix) -> list:
+        """What an RTL fix names that the project's rules forbid by code (rules_check.proposal_problems on its change)."""
+        from q3tui.flows.rtl.lib import rules_check
+
+        if fix.target != "rtl":
+            return []
+        names, naming = self.owner_rules(engine)
+        return rules_check.proposal_problems(f"{fix.change}\n{fix.expected}", rules_check.profile_for(names, naming))
+
+    async def _within_rules(self, ctx: StepContext, stage: Stage, result) -> PpaPlan:
+        """A fix that names a construct the project's rules forbid (FX1B venc_tq F26: `$signed` operands under TYP-01) is asked once more, in the
+        same session, to be written within them (FR-13 D1); `_rule_problems` drops what still breaks them."""
+        import dataclasses
+
+        out: PpaPlan = result.output
+        bad = [(i, f, p) for i, f in enumerate(out.fixes[:5], 1) if (p := self._problems(ctx.engine, f))]
+        if not bad or not result.session_id:
+            return out
+        ctx.emit("log", message="PPA: " + "; ".join(f"fix {i} uses {', '.join(f'{v.message} [{v.rule}]' for v in p)}" for i, _, p in bad)
+                                + " — forbidden by the project's RTL rules: asked to write it within them")
+        ask = ("# Task: within the project's RTL rules\n" + "\n".join(
+            f"- Fix {i} ({f.module}): {', '.join(f'{v.message} [{v.rule}]' for v in p)}" for i, f, p in bad)
+            + "\nThe rtl step writes every fix by the project's RTL rules (in your task): these constructs are forbidden there. Write each of these fixes "
+              "so that it reaches the same goal within the rules (for signed arithmetic: unsigned vectors, two's complement or offset binary written "
+              "out in bit-level logic), and name no forbidden construct, also not as the thing to remove; drop a fix that cannot. Answer again with every fix.")
+        try:
+            again = await ctx.llm(dataclasses.replace(stage, prompt=ask, resume=result.session_id, deny_dirs=list(stage.deny_dirs)))
+            if again.output is not None:
+                return again.output
+        except StepFailed:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the session could not go on: the fixes that break the rules are dropped
+            ctx.emit("warning", message=f"PPA: could not ask for fixes within the rules: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}")
+        return out
+
+    def _rule_problems(self, engine, kept: list) -> tuple[list, list[str]]:
+        """(the fixes the project's rules allow, why each other one is dropped): never offered for a hand-off."""
+        ok, dropped = [], []
+        for i, f in kept:
+            if p := self._problems(engine, f):
+                dropped.append(f"fix {i}: forbidden by the project's RTL rules: {', '.join(f'{v.message} [{v.rule}]' for v in p)}")
+            else:
+                ok.append((i, f))
+        return ok, dropped
 
     # -- after the gate ---------------------------------------------------------------------------------------------
 

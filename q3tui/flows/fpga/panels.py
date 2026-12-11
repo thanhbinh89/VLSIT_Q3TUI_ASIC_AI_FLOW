@@ -487,10 +487,10 @@ def _fix_rows(app: "Q3TUIApp") -> list[tuple]:
     p = _plan(app)
     rows = []
     for f in p.get("fixes", []):
-        from q3tui.flows.fpga.lib.plan import handoff_label
+        from q3tui.flows.fpga.lib.plan import handoff_label, modules_of
 
         label, style = handoff_label(f)
-        rows.append((f["id"], f["id"], f["target"], f.get("module") or "–", f["change"][:90], Text(label, style=style)))
+        rows.append((f["id"], f["id"], f["target"], ", ".join(modules_of(f)) or "–", f["change"][:90], Text(label, style=style)))  # (FR-13 D2: every module)
     return rows
 
 
