@@ -34,6 +34,13 @@
   forbid (`$signed` under TYP-01, …) is asked once more to be written within them, else dropped; the dv triage reads the rule files
   before an RTL fix. A PPA fix and a triage verdict (dv, smoke) name every module the change needs (`also`): each gets the request.
   docs/spec/fpga-flow.md "PPA optimization", dv-flow.md, rtl-flow.md.
+- Child project files in the inputs hashes (FR-14): a file of a child project is named by the child as `child_projects` writes it
+  and its place in the child (`../isp_raw/src/rtl/filelist.f`), not by its absolute path, so an integration project and its
+  children checked out or copied elsewhere in the same layout (another worktree, the main checkout, a scratch copy whose children
+  are links) find `parse`, `rtl` and the steps after them up to date. Steps recorded before stay up to date where they ran; new
+  `q3tui rekey` (there) or `q3tui rekey --from <where they ran>` (in a copy) re-records them, changing only their inputs hash. Any
+  other input outside the project keeps its absolute path; `q3tui status` names it on a step that is out of date ("inputs hashed
+  by absolute path: …"). docs/spec/pipeline.md "Changes propagate…" (8), rtl-flow.md "Child projects".
 
 ## 0.1.0 — 2026-10 (Beta)
 
