@@ -55,6 +55,20 @@ class _Turn:
     waited: bool
 
 
+def _child_name(f: Path, real: Path, names: list[tuple[Path, str]]) -> str | None:
+    """A child project's file by the child's name in the hashes and its place in the child (`Engine._key`, FR-14), None for a file of no child
+    (`real`: `f` resolved; `names`: (root, name), the deepest first). Its place as the path gives it first: a file the child lists that is a
+    link elsewhere is still the child's file."""
+    if not names:
+        return None
+    for p in (Path(os.path.normpath(os.path.abspath(f))), real):
+        for root, name in names:
+            if p.is_relative_to(root):
+                inside = p.relative_to(root).as_posix()
+                return name if inside == "." else f"{name}/{inside}"
+    return None
+
+
 def _alive(pid: int) -> bool:
     """A process that is running (a run that ended and was not reaped yet, a zombie, has ended)."""
     try:
@@ -335,40 +349,131 @@ class Engine:
         self._base = self.state.model_dump(mode="json")
 
     def _upgrade_records(self) -> None:
-        """A step whose inputs grew in a later Q3TUI (`StepDef.inputs_before`): its done result, recorded with the hash of the inputs it had, is
-        taken as made from the inputs of now when it still holds for the files added (`kept_on_upgrade`), else it is stale (FR-13 C: simulate and
-        the RTL). Done on the state as read, before this process changes anything: it is what pipeline.json says, never written over a newer
-        record of another process; the step's next run records the new hash."""
+        """Done results an earlier Q3TUI recorded, taken as this one records them when nothing they were made from changed:
+        - a step whose inputs grew (`StepDef.inputs_before`): its result, recorded with the hash of the inputs it had, is taken as made from the
+          inputs of now when it still holds for the files added (`kept_on_upgrade`), else it is stale (FR-13 C: simulate and the RTL);
+        - a step that reads files of child projects, recorded with those files named by their absolute path (before FR-14): its hash under those
+          names is the record's (so only where its steps ran: elsewhere the names were others; `rekey` writes the new hash into pipeline.json,
+          and takes the place they ran in).
+        Done on the state as read, before this process changes anything: it is what pipeline.json says, never written over a newer record of
+        another process; the step's next run records the new hash."""
+        kids = self._child_names()
         for step in self.steps:
             rec = self.state.steps.get(step.name)
             if rec is None or rec.status != "done" or rec.origin == "user" or not rec.inputs_hash:
                 continue
             try:
                 before = step.inputs_before(self)
-                if before is None:
+                ins = step.inputs(self) if before is not None or kids else []
+                reads_child = self._reads_child(ins, kids)
+                if before is None and not reads_child:
                     continue
-                now = self.inputs_hash(step)
-                if rec.inputs_hash != now and rec.inputs_hash == self.inputs_hash(step, inputs=before) and step.kept_on_upgrade(self, rec):
+                now = self.inputs_hash(step, inputs=ins, names=kids)
+                if rec.inputs_hash == now:
+                    continue
+                if reads_child and rec.inputs_hash == self.inputs_hash(step, inputs=ins, names=[]):
+                    rec.inputs_hash = now
+                elif (before is not None and rec.inputs_hash in {self.inputs_hash(step, inputs=before, names=n) for n in (kids, [])}
+                      and step.kept_on_upgrade(self, rec)):
                     rec.inputs_hash = now
             except Exception:  # noqa: BLE001 — a step whose files cannot be listed now: left as recorded (stale)
                 continue
+
+    def rekey(self, at: Path | None = None) -> list[str]:
+        """FR-14: write into pipeline.json the inputs hash of this version for every done step of this flow that an earlier Q3TUI recorded with the
+        files of the child projects named by their absolute path, when it is up to date under those names: here (`at` None), or with the project
+        at `at` when its steps ran (its absolute path then: a copy made before the upgrade, `q3tui rekey --from`). Only that hash changes, and only
+        while pipeline.json still holds the hash recorded then (under its lock: a step another run records meanwhile keeps its record). After it,
+        a copy of the project and its children in the same layout finds those steps up to date. Returns the steps it changed."""
+        from q3tui.flows.rtl.lib import children
+
+        kids = self._child_names()
+        if self.read_only or not kids or not self.state_path.is_file():
+            return []
+        then = [] if at is None else children.hash_names(self, Path(os.path.abspath(at)))
+        import fcntl
+
+        changed: list[str] = []
+        with open(self.project.state_dir / "pipeline.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self.reload()  # (the records as pipeline.json has them now: its change requests and seen versions are in the hashes)
+            disk = json.loads(self.state_path.read_text())
+            for step in self.steps:
+                d = (disk.get("steps") or {}).get(step.name)
+                if not isinstance(d, dict) or d.get("status") != "done" or d.get("origin") == "user" or not d.get("inputs_hash"):
+                    continue
+                try:
+                    ins = step.inputs(self)
+                    if not self._reads_child(ins, kids):
+                        continue
+                    now = self.inputs_hash(step, inputs=ins, names=kids)
+                    if d["inputs_hash"] != now and d["inputs_hash"] == self.inputs_hash(step, inputs=ins, names=then):
+                        d["inputs_hash"] = now
+                        changed.append(step.name)
+                except Exception:  # noqa: BLE001 — a step whose files cannot be listed now: left as recorded
+                    continue
+            if changed:
+                PipelineState.model_validate(disk).save(self.state_path)
+        self.reload()
+        return changed
+
+    def _child_names(self) -> list[tuple[Path, str]]:
+        """The child projects' roots with the names their files have in the hashes (`children.hash_names`); [] without children."""
+        from q3tui.flows.rtl.lib import children
+
+        return children.hash_names(self)
+
+    def _reads_child(self, files: list[Path], names: list[tuple[Path, str]]) -> bool:
+        """Any of `files` is a child project's (its name in the hashes is the child's, `_child_name`)."""
+        root = self.project.root
+        return bool(names) and any(_child_name(f, r, names) is not None for f in files if not (r := f.resolve()).is_relative_to(root))
+
+    def path_dependent_inputs(self, step: StepDef) -> list[str]:
+        """The step's inputs named in its hash by their absolute path: outside the project, the q3tui package and the child projects (the user's
+        ~/.q3tui, a library). At another place of the project they are still there under the same names; a copy of them elsewhere has other
+        names, and the step reads stale (FR-14 R3: `status` says so)."""
+        root, names = self.project.root, self._child_names()
+        out = set()
+        for f in step.inputs(self):
+            r = f.resolve()
+            if not (r.is_relative_to(root) or r.is_relative_to(PACKAGE) or _child_name(f, r, names) is not None):
+                out.add(self.project.rel(f))
+        return sorted(out)
+
+    def _path_note(self, step: StepDef) -> str:
+        """The note of a step whose inputs changed: its inputs hashed by their absolute path, when it has some (a copy of the project elsewhere
+        names them otherwise: that alone makes it stale there); '' when none."""
+        try:
+            fixed = self.path_dependent_inputs(step)
+        except Exception:  # noqa: BLE001 — a note never fails the status
+            return ""
+        return f"inputs hashed by absolute path: {', '.join(fixed[:2])}{' …' if len(fixed) > 2 else ''}" if fixed else ""
 
     def step(self, name: str) -> StepDef:
         if name not in self.by_name:
             raise EngineError(f"unknown step '{name}' (steps: {', '.join(self.by_name)})")
         return self.by_name[name]
 
-    def _key(self, f: Path) -> str:
+    def _key(self, f: Path, names: list[tuple[Path, str]] | None = None) -> str:
         """A file's name in the hashes: relative to the project; a built-in one (a template, the default rules) relative to the q3tui package,
         so another checkout or install of Q3TUI with the same files leaves every step as it is (by its absolute path, running the TUI from a
-        second checkout made each step with a built-in input stale)."""
+        second checkout made each step with a built-in input stale); a child project's by the child as `child_projects` names it and its place
+        in the child (`../isp_raw/src/rtl/filelist.f`), so another checkout, or a copy of the project with its children in the same layout,
+        leaves every step as it is too (FR-14: by its absolute path, every step reading a child's file was stale there). `names`: the children's
+        names (`_child_names`; [] names their files by their path, as before FR-14). Any other file outside the project by its absolute path:
+        it stays where it is when the project moves (the user's ~/.q3tui, a library), `path_dependent_inputs`."""
         r = f.resolve()
-        if not r.is_relative_to(self.project.root) and r.is_relative_to(PACKAGE):
-            return "q3tui/" + str(r.relative_to(PACKAGE))
+        if not r.is_relative_to(self.project.root):
+            if r.is_relative_to(PACKAGE):
+                return "q3tui/" + str(r.relative_to(PACKAGE))
+            name = _child_name(f, r, self._child_names() if names is None else names)
+            if name is not None:
+                return name
         return self.project.rel(f)
 
-    def _hash_files(self, files: list[Path]) -> dict[str, str]:
-        return {self._key(f): sha256_file(f) for f in files if f.is_file()}
+    def _hash_files(self, files: list[Path], names: list[tuple[Path, str]] | None = None) -> dict[str, str]:
+        names = self._child_names() if names is None else names
+        return {self._key(f, names): sha256_file(f) for f in files if f.is_file()}
 
     def _inputs_hash_without_feedback(self, step: StepDef, feedback: list[str], files: dict[str, str] | None = None) -> str:
         """The inputs hash as it was before `feedback` was queued (to tell if anything else changed)."""
@@ -379,12 +484,15 @@ class Engine:
         finally:
             self.state.feedback[step.name] = saved
 
-    def inputs_hash(self, step: StepDef, files: dict[str, str] | None = None, inputs: list[Path] | None = None) -> str:
-        """The hash of what the step's result is made from. `inputs`: those files instead of the step's inputs (`inputs_before`)."""
+    def inputs_hash(self, step: StepDef, files: dict[str, str] | None = None, inputs: list[Path] | None = None,
+                    names: list[tuple[Path, str]] | None = None) -> str:
+        """The hash of what the step's result is made from. `inputs`: those files instead of the step's inputs (`inputs_before`); `names`: the
+        child projects' names for their files (`_key`; [] as before FR-14)."""
         ins = step.inputs(self) if inputs is None else inputs
+        names = self._child_names() if names is None else names
         data = {
-            "files": self._as_seen(step.name, self._hash_files(ins)) if files is None else files,
-            "missing": sorted(self._key(f) for f in ins if not f.is_file()),
+            "files": self._as_seen(step.name, self._hash_files(ins, names)) if files is None else files,
+            "missing": sorted(self._key(f, names) for f in ins if not f.is_file()),
             "feedback": self.state.feedback.get(step.name, []),
         }
         opts = {k: step.options[k] for k in step.hashed_options if step.options.get(k) not in (None, "", [], {})}
@@ -459,8 +567,11 @@ class Engine:
             status, detail = ("stale" if rec.outputs else "pending"), "interrupted (the run was stopped during this step)"
         elif rec and rec.status == "done":
             status = "user" if rec.origin == "user" else "done"
-            if rec.inputs_hash != self.inputs_hash(step) or self.state.feedback.get(step.name):
+            moved = rec.inputs_hash != self.inputs_hash(step)
+            if moved or self.state.feedback.get(step.name):
                 status = "stale"  # (change requests queued for it are never in its result: it runs for them)
+            if moved:
+                detail = self._path_note(step)
             current = self._hash_files(step.outputs(self))
             edited = sorted(p for p, h in rec.outputs.items() if current.get(p) not in (None, h))
         elif rec and rec.status == "failed":

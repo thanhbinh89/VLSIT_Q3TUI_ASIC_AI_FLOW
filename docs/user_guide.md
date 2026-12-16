@@ -512,7 +512,9 @@ The child modules are not rule-checked, style-linted or edited. A parent and a c
 
 What you see: a warning per child that has not passed its own rtl flow (or changed since); `src/rtl/child/provided.json` (code writes it: unit, owner, source file, sha256);
 a hand edit of a copy is restored with a warning; lint findings in a child file are warnings that name the child. Editing a file in a child makes the parent's rtl step stale, and the
-next run copies it again. A question about a child module names the child.
+next run copies it again. A question about a child module names the child. A child's files are named in the step's hashes by the entry of `child_projects`
+(`../cha/src/rtl/m_cha_top.sv`), so the parent and its children copied or checked out elsewhere in the same layout are up to date there; steps recorded before
+that (absolute paths) take `q3tui rekey` where they ran, or `q3tui rekey --from <that folder>` in the copy.
 
 Where fixes go: into the child (`fix it in ../cha, then run this project again`). A change request `[rtl:m_cha_top] …`, a sanity / FPGA / ASIC hand-off or a synthesis error on a child module
 is refused or fails with that message; nothing is edited in the copy.
@@ -554,6 +556,7 @@ are recognised only to keep them out of the RTL; they are not taken yet. Nothing
 | `status` / `questions` | Step states, gates and open questions. |
 | `answer`, `approve`, `change`, `gate` | The same actions as in the TUI ([§7](#7-commands-and-keys)). `answer ID --accept-default` confirms what the step assumed: the question is answered and nothing runs again. |
 | `reset STEP` | Clear a step's generated outputs (shows the plan, backs up first). |
+| `rekey [--from DIR]` | Re-record the steps of an integration project recorded with child project files named by their absolute path (before FR-14), so a copy elsewhere is up to date ([§10](#building-a-parent-from-child-projects)). |
 | `flow list` / `flow check` | The available flows / check one. |
 | `auto` | Full unattended run of the flow chain ([§11](#11-unattended-runs-and-the-fix-loop)). |
 | `loop` | CDC / RDC fix loop, with `--flow sanity`. |
@@ -579,6 +582,7 @@ Settings come from `./q3tui.yaml` over `~/.q3tui/q3tui.yaml` ([§6](#6-settings)
 | A second run does not start, or waits | One run per flow per project folder (`.q3tui/run.<flow>.lock`); a step another run is executing is waited for. Use the TUI as a watcher meanwhile. |
 | A gate will not approve | Open the Questions tab (`o`) and unconfirmed review items ([§4](#4-gates-and-review)); `/approve --force` only when you have judged it fine. |
 | A step re-ran something you did not expect | Everything is content-hashed: check what changed (`q3tui history diff`). `format` asks before touching a file you edited. |
+| An integration project reads `parse` / `rtl` **stale** in another checkout or copy, nothing changed | Its steps were recorded before Q3TUI named child project files by their `child_projects` entry (FR-14). Run `q3tui rekey` where its flows ran, then copy; or in the copy, `q3tui rekey --from <the project's folder where its flows ran>`. A step still stale names any input hashed by its absolute path in `q3tui status`. |
 | Cost is higher than expected | `q3tui cost`, `q3tui stats`; use a cheaper model per step, `llm.max_budget_usd`, or `llm.effort: low`. |
 | Wrong state, want to start a step over | `q3tui reset STEP` (your hand-written files and `reviews/` are kept). |
 

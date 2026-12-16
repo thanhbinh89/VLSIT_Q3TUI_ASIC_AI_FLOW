@@ -399,6 +399,36 @@ def status(c: Ctx) -> None:
 
 
 @main.command()
+@click.option("--from", "at", type=click.Path(file_okay=False, path_type=Path),
+              help="The project's folder when its steps ran (its absolute path then), for a copy made before this Q3TUI; default: here.")
+@pass_ctx
+def rekey(c: Ctx, at: Path | None) -> None:
+    """Re-record the inputs hashes an earlier Q3TUI made with child projects' files named by their absolute path (FR-14).
+
+    Every done step of the flows of pipeline.flow and pipeline.chain that reads child project files and is up to date under those names
+    gets the hash of this version (the files named by the child as child_projects writes it); nothing else changes. Afterwards a copy of
+    the project and its children in the same layout (another checkout, the main checkout) finds those steps up to date."""
+    from q3tui import flows
+
+    project = c.project
+    names = list(dict.fromkeys([project.flow_ref(), *project.cfg.pipeline.chain]))
+    total = 0
+    for name in names:
+        try:
+            engine = Engine(project, flow=flows.load_flow(name, project.root))
+        except Exception as exc:  # noqa: BLE001 — a flow of the chain that cannot be loaded here: said, the others go on
+            console.print(f"[yellow]{name}: not loaded ({escape(str(exc))})[/yellow]")
+            continue
+        changed = engine.rekey(at)
+        total += len(changed)
+        if changed:
+            console.print(f"{name}: re-recorded {', '.join(changed)}")
+    if not total:
+        console.print("nothing to re-record (no step recorded with child project files named by their absolute path"
+                      + (f" at {at}" if at else " here") + ", or none up to date under those names)")
+
+
+@main.command()
 @click.argument("step", type=GATES)
 @click.option("--only", is_flag=True, help="Reset just this step (downstream steps become stale instead).")
 @click.option("--yes", "-y", is_flag=True, help="Do not ask for confirmation.")

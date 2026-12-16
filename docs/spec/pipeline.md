@@ -49,6 +49,18 @@ How every step follows it:
    hash; bumping it (when Q3TUI's checks on that step's result change) makes its done
    result stale. The re-run changes nothing by itself (no LLM); if the result now fails a
    check it is repaired, and only the repair propagates.
+8. **The hashes do not depend on where the project is** (`Engine._key`). An input file is
+   named by its path relative to the project; a built-in one (a template, the default
+   rules) relative to the q3tui package; a file of a child project
+   (`pipeline.step_options.rtl.child_projects`, [rtl-flow.md](rtl-flow.md) "Child projects")
+   by the child as the option writes it and its place in the child
+   (`../isp_raw/src/rtl/filelist.f`, `children.hash_names`; FR-14). So another checkout or
+   install of Q3TUI, another checkout of the project, or a copy of the project with its
+   children in the same layout (a child may be a link to the real one) leaves every step
+   as it is. Any other file outside the project keeps its absolute path as its name: it
+   stays where it is when the project moves (the user's `~/.q3tui`, a library); a step out
+   of date with such inputs says so in `q3tui status` ("inputs hashed by absolute path:
+   …", `Engine.path_dependent_inputs`), since a copy of them elsewhere is another input.
 
 | Step | Update unit | Full regeneration only when |
 |---|---|---|
@@ -308,6 +320,13 @@ given to (FR-11).
   taken as made from the inputs of now when it still holds for the files added (`simulate`: the RTL is the one it ran on —
   `tb`, which takes it too, up to date and run before it, else the history's version current when it started), else it is stale. Done on the state as read from pipeline.json, before this process changes
   anything, so it never writes over a newer record of another process; the step's next run records the new hash.
+- **Child project files named by their absolute path** (before FR-14; `Engine._upgrade_records`): a done step that reads files of child
+  projects (`parse`, `rtl`) and was recorded with them named by their absolute path is up to date when its hash under those names is the
+  record's, so where its steps ran (elsewhere those paths were others). `q3tui rekey` writes the hash of now into pipeline.json for every
+  such step of the flows of `pipeline.flow` and `pipeline.chain` (`Engine.rekey`: under the file lock, only that hash, only while the file
+  still holds the one recorded); afterwards a copy of the project in another place is up to date. `q3tui rekey --from <folder>` does it in a
+  copy made before the upgrade: `<folder>` is the project's absolute path where its steps ran (the children at the same places relative to
+  it, as `child_projects` names them).
 
 ## Questions go to the step they belong to
 
