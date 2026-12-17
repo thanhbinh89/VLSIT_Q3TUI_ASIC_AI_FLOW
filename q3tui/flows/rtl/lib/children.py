@@ -87,6 +87,25 @@ def _root(base: Path, entry: str) -> Path:
     return _real(p if p.is_absolute() else base / p)
 
 
+def hash_names(engine, at: Path | None = None) -> list[tuple[Path, str]]:
+    """(a child's root, the name its files have in the inputs hashes), the deepest root first, for `Engine._key` (FR-14): the entry as the
+    option writes it, normalised (`../isp_raw`, `~/ips/cha`, `$IPS/cha`), so a hash depends on the configuration and the children's files,
+    never on where the project and its children are on disk (another checkout, a copy with the same layout, a copy whose children are links
+    to them). `at`: the names Q3TUI gave them before FR-14, with this project at `at` (its absolute path then): each child's absolute path
+    there (`q3tui rekey --from`). [] without children. Never raises."""
+    try:
+        entries = configured(engine)
+        kids = resolve(engine.project.root, entries) if entries else []
+    except Exception:  # noqa: BLE001 — a hash never fails on the option: its files are then named by their path
+        return []
+    out = []
+    for c in kids:
+        entry = os.path.expandvars(os.path.expanduser(c.entry)) if at is not None else c.entry
+        name = os.path.normpath(os.path.join(at, entry)) if at is not None else os.path.normpath(entry)
+        out.append((c.root, Path(name).as_posix()))
+    return sorted(out, key=lambda kv: len(kv[0].parts), reverse=True)
+
+
 def _rtl_rel(cfg: Config | None) -> str:
     """The child's RTL folder as its own rtl step has it: the step's option `rtl_dir`, else `project.rtl_dir`."""
     if cfg is None:

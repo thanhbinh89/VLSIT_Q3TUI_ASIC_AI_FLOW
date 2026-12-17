@@ -140,8 +140,10 @@ and the failure is not cached, so a re-run fails the same way until the child is
 a child's (Yosys: ``Module `m_cha_top' referenced in module `m_par_top' …``) is the own module's: the own modules are matched first, so it goes to a fix round.
 
 **Staleness.** The `rtl` step's inputs are each child's `q3tui.yaml`, filelist and listed files, the registry and the copies. A child change makes it stale; its run copies again, then every step that reads
-the RTL is stale in turn (content hashes). `parse` also reads the children's filelists (a code-only re-fit, no LLM, when only children changed). Known limitation: the keys of child files are absolute paths, so moving
-the whole tree makes the `rtl` step stale once (a run with no LLM call).
+the RTL is stale in turn (content hashes). `parse` also reads the children's filelists (a code-only re-fit, no LLM, when only children changed). A child's file is named in the hashes by the child as
+`child_projects` writes it and its place in the child (`../cha/src/rtl/m_cha_top.sv`; FR-14), never by its absolute path: the project and its children copied or checked out elsewhere in the same layout
+(another git worktree, the main checkout, a scratch copy whose children are links to them) are up to date there. Steps recorded before FR-14 (absolute names) stay up to date where they ran; `q3tui rekey`
+(there, or `--from <that folder>` in a copy) records them under the new names ([pipeline.md](pipeline.md) "Child project files named by their absolute path").
 
 **Child status.** Per child a warning when it has no history mark `passed/rtl` ("child project ../cha has not passed its own rtl flow (no history mark passed/rtl)"), when its listed files or filelist changed since that mark,
 or when its history cannot be read. The child's history is only read, never written.
