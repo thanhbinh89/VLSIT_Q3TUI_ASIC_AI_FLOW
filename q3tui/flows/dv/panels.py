@@ -40,8 +40,10 @@ def _plain(app: "Q3TUIApp") -> bool:
 def _tests(app: "Q3TUIApp") -> list[dict]:
     """The tests as {tc_id, name, kind, requirement_ids, description, detail}: from the contract, or from the plan."""
     if _plain(app):
-        return [{"tc_id": c.get("tc_id", ""), "name": c.get("name", ""), "kind": "–", "requirement_ids": c.get("req_ids") or [], "description": c.get("description", ""),
-                 "detail": (f"- only when `{c['conditional_param']}` is enabled" if c.get("conditional_param") else "")}
+        return [{"tc_id": c.get("tc_id", ""), "name": c.get("name", ""), "kind": c.get("origin") or "–", "requirement_ids": c.get("req_ids") or [],
+                 "description": c.get("description", ""),
+                 "detail": (f"- only when `{c['conditional_param']}` is enabled" if c.get("conditional_param") else "")
+                           + (f"\n- imported: {c['origin_note']}" if c.get("origin_note") else "")}
                 for c in (artifact(app, PLAN, {}) or {}).get("test_cases", []) if isinstance(c, dict)]
     return [{**t, "kind": f"{t.get('kind', '')} · {t.get('milestone', '')}", "detail": (f"- objectives: {', '.join(t.get('objective_ids') or []) or '–'}\n- scoreboard rules: "
              f"{', '.join(t.get('rule_ids') or []) or '–'}" + (f"\n- only when `{t['conditional_param']}` is enabled" if t.get("conditional_param") else ""))}
@@ -127,7 +129,7 @@ def _compile_cell(c: dict) -> Text:
 
 def _case_rows(app: "Q3TUIApp") -> list[tuple]:
     return [(c.get("tc_id", ""), c.get("tc_id", ""), c.get("name", ""), str(len(c.get("req_ids") or [])), _tick(c.get("selected")), _compile_cell(c),
-             short(c.get("description", ""), 70)) for c in _cases(app)]
+             c.get("origin") or "–", short(c.get("description", ""), 70)) for c in _cases(app)]
 
 
 def _case_detail(app: "Q3TUIApp", key: str) -> str:
@@ -402,8 +404,9 @@ def _tabs_for(kind: str) -> tuple[TabSpec, ...]:
                         "planned: a test checks it · open / blocked: an issue waits for your answer (the Questions tab) · not_observable / excluded: not simulated, and said so",
                         urgent=_req_urgent, empty="no verification_contract.json / test_plan.json yet — run (r)"))
     if kind == "dv_tb":
-        return (TabSpec("cases", "Test cases", ("TC", "Name", "REQs", "Selected", "Compile", "Description"), _case_rows, _case_detail,
-                        "plain testbench: each test case and whether it compiles with the RTL — the files are on the Files tab",
+        return (TabSpec("cases", "Test cases", ("TC", "Name", "REQs", "Selected", "Compile", "Origin", "Description"), _case_rows, _case_detail,
+                        "plain testbench: each test case and whether it compiles with the RTL — the files are on the Files tab · Origin, of a testbench imported from another "
+                        "project: imported-kept, written (it came with the import and was written here), new",
                         urgent=_case_hint, empty="no selected_testplan.json — the plain testbench writes it (the UVM one has the Regions and Conformance tabs)"),
                 TabSpec("worklist", "Regions", ("Region", "Kind", "Owner", "Done", "Where"), _item_rows, _item_detail,
                         "UVM testbench: the regions the agent (or you) implement — the stages never see the RTL",

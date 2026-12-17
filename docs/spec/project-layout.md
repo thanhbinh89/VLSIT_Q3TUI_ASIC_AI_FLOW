@@ -98,10 +98,12 @@ A file you provide counts as the output of its step. That step is marked
 |---|---|---|
 | an idea | `--intent "..."`, `--intent-file F` or `spec/intent.md` | spec |
 | a spec | `--spec my_spec.pdf` (copied into `spec/`) | parse |
-| a project (spec documents, RTL) | `q3tui import DIR` / `run --import DIR` | spec: the documents (in `spec/ref/`) are ported into the template's sections; RTL is checked and conformed by the rtl flow; testbench, SVA and scripts are left out ([spec-flow.md](spec-flow.md) "Importing") |
+| a project (spec documents, RTL) | `q3tui import DIR` / `run --import DIR` | spec: the documents (in `spec/ref/`) are ported into the template's sections; RTL is checked and conformed by the rtl flow; SVA and scripts are left out ([spec-flow.md](spec-flow.md) "Importing") |
+| a plain testbench Q3TUI made in another project | `q3tui --flow dv import X/src/tb --kind tb` | testplan: the project's test plan is the starting plan, the files that still apply are kept ([dv-flow.md](dv-flow.md) "Importing a testbench") |
 
-The assistant's `import_file` does the same (a file or a folder; kind `all | spec | rtl`). What each import
-brought in is recorded in `.q3tui/imports/<kind>.json` (source, files and hashes; for RTL the module hierarchy): steps
+The assistant's `import_file` does the same (a file or a folder; kind `all | spec | rtl | tb`). What each import
+brought in is recorded in `.q3tui/imports/<kind>.json` (source, files and hashes; for RTL the module hierarchy; for a testbench its project and, under `plan`, the test plan with the
+requirements, parameters and spec sections it was made for): steps
 list it as an input, so a re-import makes them stale.
 
 ## Protecting user edits

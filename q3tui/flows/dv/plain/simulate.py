@@ -350,9 +350,16 @@ async def run(step, ctx) -> None:
         elif status != "PASS":
             failed.append((tc, note))
     lay.reports.mkdir(parents=True, exist_ok=True)
+    origin = {c["tc_id"]: c.get("origin") or "–" for c in cases}  # (a testbench imported from another project: imported-kept | written | new)
+    origin = origin if set(origin.values()) != {"–"} else {}
+    refs = (artifacts.read(project, "selected_testplan.json") or {}).get("dut_references") or []
+    head, rule = (" Origin |", "---|") if origin else ("", "")
     (lay.reports / "dv_test_results.md").write_text(
-        "# Test results (released RTL as the DUT)\n\nStatus is read from the simulator log of each run (`schemas/dv_evidence.json`).\n\n| Test | Name | Requirements | Status | Note |\n|---|---|---|---|---|\n"
-        + "".join(f"| {a} | `{b}` | {c} | {d} | {e} |\n" for a, b, c, d, e in rows)
+        "# Test results (released RTL as the DUT)\n\nStatus is read from the simulator log of each run (`schemas/dv_evidence.json`).\n\n"
+        f"| Test | Name | Requirements |{head} Status | Note |\n|---|---|---|{rule}---|---|\n"
+        + "".join(f"| {a} | `{b}` | {c} |{f' {origin[a]} |' if origin else ''} {d} | {e} |\n" for a, b, c, d, e in rows)
+        + ("\nThe imported testbench looks into the DUT past its ports here (the testbench checks a black box):\n\n"
+           + "".join(f"- `{r['file']}:{r['line']}`: `{r['ref']}`\n" for r in refs) if refs else "")
         + ("\nTIMEOUT: the run was stopped at the time limit of the `run` tool (`timeout_s` in config/tools.json); it is not judged.\n" if timed_out else "")
         + ("\nBLOCKED: the test could not run for want of input files that are not in the project (programs, images, golden exports); it is neither passed "
            "nor handed back to the testbench.\n" if blocked else "")

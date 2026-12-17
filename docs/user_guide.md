@@ -219,7 +219,8 @@ spec ─► parse ─► config
   testbench, built from the spec, the requirements and the configuration — never from the RTL, except the UVM backend's last phase,
   where the RTL is integrated as the DUT), `prepare` (the programs and data the plain testbench's tests load) and `simulate`
   (the tests run, every status read from the simulator log). The testbench kind is the `tb` step's `testbench` option: `plain`,
-  `uvm` (needs a VIP) or `auto`. Reports are in `reports/`; example: `examples/axi4_sram_ctrl`. Testbench files cannot be imported yet.
+  `uvm` (needs a VIP) or `auto`. Reports are in `reports/`; example: `examples/axi4_sram_ctrl`. A plain testbench Q3TUI made in another
+  project can be imported with its test plan ([§12](#12-history-and-import)).
 - **`sanity`** takes the RTL (read only) and the SDC, and runs CDC / RDC analysis with Synopsys VC Static. One LLM stage decides the
   analysis environment (resets, black boxes, constants) and, later, reviews the violations; code runs the tool and checks the result.
   A missing tool fails the step ("not run"); it never passes.
@@ -540,9 +541,24 @@ passes (`passed/<flow>`). It is separate from your git (never pushed, never touc
 Off with `pipeline.history: false`. Details: [history.md](spec/history.md).
 
 **Import.** `q3tui import PATH [--kind all|spec|rtl|tb|sva]` copies your own files into the project: spec documents go to `spec/ref/`
-(the spec step ports them into its template), RTL is mapped and checked against the rules, not rewritten. Testbench and SVA files
-are recognised only to keep them out of the RTL; they are not taken yet. Nothing runs: `q3tui run` next. Details:
+(the spec step ports them into its template), RTL is mapped and checked against the rules, not rewritten. SVA files
+are recognised only to keep them out of the RTL; no flow takes them now. Nothing runs: `q3tui run` next. Details:
 [spec-flow.md](spec/spec-flow.md) "Importing".
+
+*Reusing an IP another Q3TUI project built*, with its plain testbench:
+
+```bash
+cp ../x/schemas/structured_spec.json schemas/                  # first, before anything ran: its requirement ids stay
+q3tui --flow rtl import ../x/src/rtl --kind rtl
+q3tui --flow dv import ../x/src/tb --kind tb                   # takes ../x/schemas/test_plan.json too
+q3tui --flow dv run
+```
+
+The test plan of `x` is the starting plan: what your spec changes or adds is planned, the rest stays, and you see at the `testplan` gate which test case is
+`imported-kept`, `imported-changed` or `new`. Test-case files and `tb_top.sv` that pass the checks and were made for the same requirements are kept without an LLM; the others are
+written again, the log says why. `--plan FILE` gives the plan when it lies elsewhere. Requirement ids belong to a project: the import compares the texts and says which ids are other
+requirements here; `--req-map FILE` (`{"REQ-016": "REQ-021", …}`) says which is which when the wording differs. In the TUI: `/import ../x/src/tb tb [--plan FILE] [--req-map FILE]`. Details:
+[dv-flow.md](spec/dv-flow.md) "Importing a testbench".
 
 ## 13. Command-line reference
 
@@ -560,7 +576,7 @@ are recognised only to keep them out of the RTL; they are not taken yet. Nothing
 | `flow list` / `flow check` | The available flows / check one. |
 | `auto` | Full unattended run of the flow chain ([§11](#11-unattended-runs-and-the-fix-loop)). |
 | `loop` | CDC / RDC fix loop, with `--flow sanity`. |
-| `import PATH` | Import your own spec / RTL files. |
+| `import PATH` | Import your own spec documents, RTL, or (dv flow) a plain testbench of another Q3TUI project; `--kind`, `--plan`, `--req-map` ([§12](#12-history-and-import)). |
 | `history …` | The project's versions. |
 | `gateway status` / `models` / `start` / `stop` / `login` / `install` | The LLM provider, the local gateway of the OpenAI providers, the ChatGPT login ([Provider](#provider)). |
 | `keys list` / `set NAME` / `clear NAME` | The providers' API keys, in `~/.q3tui/keys.env`. |
@@ -594,5 +610,5 @@ Settings come from `./q3tui.yaml` over `~/.q3tui/q3tui.yaml` ([§6](#6-settings)
   first mounts: after switching the language, reopen the tab or dialog (or restart the TUI).
 - **RTL rule checking by code** covers naming, length and the prohibited-construct list; a few rules (the abbreviation table,
   combinational-loop freedom) are guidance the LLM follows and are not independently verified.
-- **Import:** testbench and SVA files are not taken yet ([§12](#12-history-and-import)); SVA, the mutation / traceability verification
-  and the generated specification document of the former VLSIT flow were removed.
+- **Import:** a testbench is taken when Q3TUI's plain kind made it, not a UVM or another one ([§12](#12-history-and-import)); SVA, the mutation / traceability
+  verification and the generated specification document of the former VLSIT flow were removed.

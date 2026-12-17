@@ -18,7 +18,7 @@ from pathlib import Path
 
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.spec.lib.base import VlsitStep
-from q3tui.pipeline.base import StepContext
+from q3tui.pipeline.base import ImportTake, StepContext
 
 RTL_SUFFIXES = (".sv", ".v", ".svh", ".vh", ".f")
 
@@ -78,6 +78,21 @@ class TbStep(VlsitStep):
 
     def reset_files(self, engine) -> list[Path]:
         return [*self.outputs(engine), *super().reset_files(engine)]
+
+    # -- imports: the plain testbench takes one made in another project -----------------------------------------------
+
+    def import_dir(self, engine, kind: str) -> Path | None:
+        return plain.import_dir(engine, kind) if kind == "tb" and (plain := self._plain()) is not None else None
+
+    def refuse_import(self, engine, kind: str) -> str | None:
+        return ("the UVM testbench (tb option testbench) is built from its verification contract and the VIP: only the plain testbench takes one that is there"
+                if kind == "tb" and self._plain() is None else None)
+
+    def take_import(self, engine, kind: str, files: list[Path], options: dict) -> ImportTake:
+        return self._plain().take_import(engine, kind, files, options)
+
+    def on_import(self, engine, kind: str, files: list[Path]) -> None:
+        self._plain().on_import(engine, kind, files)
 
     def write_questions_file(self, engine) -> Path | None:
         """The questions Markdown as the testbench kind writes it when it runs (the plain one under its own title: FR-11 R7)."""

@@ -6,6 +6,7 @@ and a key press in the TUI do exactly the same thing.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -25,20 +26,39 @@ def import_summary(report: dict) -> str:
     """What `Engine.import_path` did, as text: per kind the files taken, what no step takes, what was left out."""
     lines = [f"imported from {report['source']}:"]
     where = {"spec": "spec documents (references: the spec step ports them into spec/spec.md with the template's sections)", "rtl": "RTL (the rtl step checks it against the RTL rules and updates what does "
-             "not follow them)", "tb": "testbench / tests (references: the tb step ports them into its test cases)",
+             "not follow them)", "tb": "testbench file(s) → {dir}/ (the tb step adopts them: what passes its checks and compiles is kept, without the LLM)",
              "sva": "SVA (references: the sva step ports them)"}
     for kind, label in where.items():
         if report.get(kind):
             files = report[kind]
+            label = label.format(dir=os.path.commonpath([os.path.dirname(f) for f in files]))
             lines.append(f"- {len(files)} {label}: " + ", ".join(files[:8]) + (f" (+{len(files) - 8} more)" if len(files) > 8 else ""))
+            lines += [f"- {note}" for note in report.get("notes", {}).get(kind, [])]
     for kind, files in report.get("not_taken", {}).items():
-        lines.append(f"- {len(files)} {kind} file(s) not imported: no step of this flow takes {kind}")
+        why = report.get("why_not", {}).get(kind) or f"no step of this flow takes {kind}" + (" (the dv flow does: q3tui --flow dv import …)" if kind == "tb" else "")
+        lines.append(f"- {len(files)} {kind} file(s) not imported: {why}")
     if report.get("skipped"):
         sk = report["skipped"]
         lines.append(f"- left out ({len(sk)}: scripts, filelists, other files): " + ", ".join(sk[:8]) + (" …" if len(sk) > 8 else ""))
     if len(lines) == 1:
         lines.append("- nothing to import")
     return "\n".join(lines)
+
+
+def import_args(args: list[str]) -> dict:
+    """The arguments of the TUI's `/import` as those of `Ops.import_files`: <path> [kind] [--plan FILE] [--req-map FILE]."""
+    from q3tui.core.importer import KINDS
+
+    out, rest, words = {}, [], iter(args)
+    for a in words:
+        if a in ("--plan", "--req-map"):
+            out[a[2:].replace("-", "_")] = next(words, "")
+        else:
+            rest.append(a)
+    if not 1 <= len(rest) <= 2 or any(a.startswith("--") for a in rest) or "" in out.values():
+        raise EngineError(f"usage: /import <path> [{'|'.join(('all', *KINDS))}] [--plan FILE] [--req-map FILE]  (a folder: everything in it, sorted by "
+                          "code; --plan, --req-map: with a testbench)")
+    return {"path": rest[0], "kind": rest[1] if len(rest) > 1 else "all", **out}
 
 
 class Ops:
@@ -246,21 +266,29 @@ class Ops:
         files = self.engine.reset(step, only)
         return f"reset {step}{' only' if only else ' and downstream'}: removed {len(files)} file(s) (backed up)"
 
-    def import_files(self, kind: str, path: str) -> str:
+    def import_files(self, kind: str, path: str, plan: str | None = None, req_map: str | None = None) -> str:
         """Import a file or a whole folder. kind `all`: sorted by code into spec documents, RTL, testbench / tests and
-        SVA (core/importer.py); spec | rtl | tb | sva: only that kind."""
+        SVA (core/importer.py); spec | rtl | tb | sva: only that kind. With a testbench (tb): `plan`, the test plan file it was made from when it
+        is not its project's schemas/test_plan.json; `req_map`, a JSON file {its REQ id: this project's REQ id}."""
         from q3tui.core.importer import KINDS
 
-        p = Path(path).expanduser()
-        if not p.is_absolute():
-            p = self.project.root / p
-        if not p.exists():
-            raise EngineError(f"no such file or folder: {path}")
+        def file(name: str) -> Path:
+            p = Path(name).expanduser()
+            p = p if p.is_absolute() else self.project.root / p
+            if not p.exists():
+                raise EngineError(f"no such file or folder: {name}")
+            return p
+
+        p = file(path)
         if kind not in ("all", *KINDS):
             raise EngineError(f"kind must be all, {', '.join(KINDS)}")
+        options = {k: file(v) for k, v in (("plan", plan), ("req_map", req_map)) if v}
+        if options and kind not in ("all", "tb"):
+            raise EngineError(f"a test plan and a REQ map go with a testbench (kind tb), not with kind {kind}")
         self._not_running("import")
-        report = self.engine.import_path(p, None if kind == "all" else {kind})
-        return self._log(None, import_summary(report))
+        report = self.engine.import_path(p, None if kind == "all" else {kind}, options)
+        unused = "\n- the test plan / REQ map given is not used: no testbench was taken" if options and not report.get("tb") else ""
+        return self._log(None, import_summary(report) + unused)
 
     # -- history (Q3TUI's own record of the project: core/history.py) --------------------------------------------
 

@@ -16,13 +16,15 @@ WRITE_SYSTEM = TEXT["WRITE_SYSTEM"]
 
 def plan_prompt(*, reqs: list[tuple[str, str, str]], params: dict[str, str], spec_files: list[str], top: str | None,
                 previous: list[dict] | None, changes: list[str], answers: dict[str, str], settled: str, feedback: list[str],
-                uncovered: list[str]) -> str:
+                uncovered: list[str], imported: bool = False) -> str:
     parts = ["# Task: test plan" + (" (cập nhật)" if previous else "")]
     parts.append(f"\nSpec: {', '.join(spec_files) or 'spec/'}" + (f"\nModule top (DUT): `{top}`" if top else ""))
     parts.append("\n## Requirement\n" + "\n".join(f"- {rid} [{cat}]: {text}" for rid, cat, text in reqs))
     parts.append("\n## Tham số đã chốt (final_config.json)\n" + ("\n".join(f"- {k} = {v}" for k, v in params.items()) or "(không có)"))
     if previous:
         parts.append("\n## Test plan hiện tại (giữ nguyên id; chỉ thay đổi phần bị ảnh hưởng)\n"
+                     + ("Các TC này được import từ project khác, file của chúng đã có và đã chạy: chỉ đổi TC có requirement đã thay đổi; requirement mới thì thêm TC mới, "
+                        "không gắn vào TC có sẵn.\n" if imported else "")
                      + "\n".join(f"- {c['tc_id']} {c['name']} → {', '.join(c['req_ids'])}: {c.get('description', '')}" for c in previous))
         if changes:
             parts.append("\n## Đầu vào đã thay đổi\n" + "\n".join(f"- {c}" for c in changes))
@@ -64,11 +66,14 @@ def top_prompt(*, path: str, top: str | None, params: dict[str, str], spec_files
 
 def group_prompt(*, cases: list[dict], paths: dict[str, str], reqs: dict[str, str], params: dict[str, str], spec_files: list[str],
                  top_path: str, answers: dict[str, str], settled: str, feedback: list[str], problems: str,
-                 existing: set[str]) -> str:
+                 existing: set[str], imported: dict[str, str] | None = None) -> str:
     parts = ["# Task: viết các test case sau (mỗi TC một file, chỉ ghi các file này)"]
     for c in cases:
         parts.append(f"\n### {c['tc_id']} {c['name']} → `{paths[c['tc_id']]}`" + (" (đã tồn tại: đọc rồi sửa)" if c["tc_id"] in existing else "")
                      + f"\n{c.get('description', '')}\nREQ: " + "; ".join(f"{r}: {reqs.get(r, '')}" for r in c["req_ids"]))
+    if imported:
+        parts.append("\n## TC có sẵn từ project khác (file được import; giữ mọi phần còn đúng, chỉ sửa theo lý do ghi ở đây)\n"
+                     + "\n".join(f"- {tc}: {why}" for tc, why in imported.items()))
     parts.append("\n## Tham số đã chốt\n" + ("\n".join(f"- {k} = {v}" for k, v in params.items()) or "(không có)"))
     parts.append(f"\nĐọc `{top_path}` để biết tín hiệu và task trợ giúp có sẵn trong tb_top (task TC được include vào bên trong module đó). "
                  f"Spec: {', '.join(spec_files) or 'spec/'}.")

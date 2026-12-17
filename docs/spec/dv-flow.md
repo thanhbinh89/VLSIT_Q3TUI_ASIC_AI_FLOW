@@ -119,6 +119,67 @@ change the expected behavior.
   killed through `run_role(…, stop=)`, the others are not started: NOT_RUN, no evidence, in the report) while the ones that failed before finish, so the
   same triage gets all of them; the fix loop goes on. A cancelled run (Ctrl-C, `x` in the TUI) kills its simulators the same way instead of waiting for them.
 
+## Importing a testbench (plain kind)
+
+An IP that another Q3TUI project built is reused with its RTL (`q3tui import --kind rtl`, [spec-flow.md](spec-flow.md) "Importing your own project") and with its
+plain testbench (FR-DDR-01). The testbench is **adopted**: `testplan` starts from the imported test plan, `tb` keeps every imported file that is still right here, and
+only what this project's spec changes, or does not cover yet, is planned and written. Code decides all of it (`plain/imported.py`).
+
+```bash
+q3tui --flow dv import ../x/src/tb --kind tb     # files → src/tb/, ../x/schemas/test_plan.json found and taken
+q3tui --flow dv run
+```
+
+**What is taken.** A folder with a `tb_top.sv` of the plain kind (it includes `tb_tests.svh`, or `tests/tc_<nnn>_<name>.sv` lie next to it), with everything below it;
+`run.sh` and `filelist.f` are left out and the framework files are written again by code. The test plan is the `schemas/test_plan.json` of the project the folder lies in (the
+nearest folder above with a `q3tui.yaml` or a `schemas/test_plan.json`), or `--plan FILE`. What is next to it comes along when it is there: the texts of the requirements and the DUT
+top (`structured_spec.json`), the parameters (in the plan) and the spec sections `tb_top.sv` is built from (that project's `spec/`). All of it is in the import record
+`.q3tui/imports/tb.json`. A testbench of another kind (a UVM environment, a bench of your own) is not taken, nor one for the UVM kind: the summary says why. Without
+a plan the files are imported, the plan is made anew, and files it does not name are removed: the summary warns. Importing again replaces the import before (backed up).
+
+**Requirement ids.** `parse` numbers the requirements as it finds them, also when it reads the same spec again: the same id in two projects is not the same requirement by
+itself. The texts are compared (normalised as in "What makes a file stale"):
+
+| The imported plan's requirement | Here |
+|---|---|
+| same id, same text | the same requirement |
+| same text under another id | that one: the ids of the plan and of the files' first lines are changed by code |
+| same id, another text | a changed requirement: the planner updates the plan with it, its test cases are written again |
+| none of these | no requirement here: dropped from its test cases, with a warning |
+| named in the REQ map | what the map says, whatever the wording |
+
+`--req-map FILE` is a JSON file `{"its REQ id": "this project's REQ id", …}` for requirements that are the same but worded differently. To keep the ids in the first place, copy the source
+project's `schemas/structured_spec.json` into this project's `schemas/` **before the first run of `parse`**: it then updates that list instead of numbering a new one. The import's
+summary and the log of `testplan` say how the ids compare. Without the source project's requirements nothing can be compared: the ids are taken as they are, with a warning.
+
+**`testplan`** takes an imported plan once. Test cases keep their ids, names and descriptions, requirements left out of simulation stay left out when they exist here with the
+same text. The LLM is called for a requirement of a test case that has another text here (an update of the plan with the changes) and for requirements no test case covers (the usual
+"asking for more", new ids after the highest): for neither, no LLM. `schemas/test_plan.json` marks each test case for your review (`origin`): `imported-kept`,
+`imported-changed` (`origin_note` says what) or `new`; the Tests tab shows it. A change request or an answer updates the plan as ever; the same plan imported again keeps what this
+project made of it; `--regenerate testplan` plans from scratch and leaves the imported plan aside.
+
+**`tb`** compares an imported file with what its own project built it from, by the rules of "What makes a file stale", and runs the code checks on it:
+
+- a test case is kept, and recorded as built from the inputs of now, when its plan entry and the texts of its requirements are the ones it was written for, its checks pass
+  and its first line names the requirements of its plan entry there. Else the stage gets the file with the reason (``TC-017: imported, does not pass the checks: …
+  no `TC_CHECK …``, `TC-021: imported; REQ-050 changed`) and changes what it needs. Only the first line gets this project's REQ ids: the ones in its comments and
+  messages stay as they were;
+- `tb_top.sv` is kept when it meets the framework contract and nothing it is built from differs; a spec section, a parameter or the DUT top that does is a small session on the file
+  (`tb_top_change`); one that breaks the contract is written;
+- another configuration (a parameter with another value) is no reason to write the test cases again: `tb` warns, and `tb_top.sv` gets its small session;
+- the compile check runs as ever: an error in an adopted file is a small fix session on it.
+
+From then on the files are the project's own: scoped change requests, decision rounds and changed declarations of `tb_top.sv` go where they always go.
+`selected_testplan.json` (`origin`), the Test cases tab and `reports/dv_test_results.md` say for each test case `imported-kept` (the file is the imported one), `written` (it came with the
+import and was written or changed here) or `new`.
+
+**Independence** holds: no stage gets the RTL, adopting is code, and an imported project that lies inside this one is denied to every stage (the folder imported from and the
+project it belongs to). A testbench written elsewhere may look into the DUT past its ports (`u_dut.<instance>.<signal>`): code reports each place (`dut_references` in
+`selected_testplan.json`, a warning, the test report).
+
+The project's own testbench is imported the same way (`q3tui --flow dv import src/tb --kind tb`): in a checkout without `.q3tui/`, whose records say what each file was built from, this
+takes the committed testbench as it is instead of writing it again. Test programs (`src/sw/`) are not part of the import: `prepare` makes them.
+
 ## Test programs: the `prepare` step (`flows/dv/prepare/`, kind `dv_prepare`)
 
 A test that loads software or data (an instruction / data memory image, a program list, the expected results of the ISA simulator, a model's golden export) needs
@@ -242,9 +303,9 @@ Read-only tables over what the steps wrote, before the usual Files / Questions t
 
 | Step | Tab | Rows (from) | Warns when |
 |---|---|---|---|
-| `testplan` | **Tests** | each test: id, name, kind, number of REQs, description (the contract's tests, or the plain test plan); the detail pane has the REQs |  – |
+| `testplan` | **Tests** | each test: id, name, kind (plain, with an imported plan: imported-kept / imported-changed / new), number of REQs, description (the contract's tests, or the plain test plan); the detail pane has the REQs |  – |
 | `testplan` | **Requirements** | each requirement: category, status (planned / open / blocked / not_observable / …), the tests that check it (the contract's, or the spec's with the plan's coverage) | a requirement is open, blocked or draft (answer on the Questions tab) |
-| `tb` | **Test cases** | plain: each test case: selected, compile ✔ / ✘, file (`selected_testplan.json`) | a selected test case does not compile |
+| `tb` | **Test cases** | plain: each test case: selected, compile ✔ / ✘, origin (with an imported testbench: imported-kept / written / new), file (`selected_testplan.json`) | a selected test case does not compile |
 | `tb` | **Regions** | each region of the testbench the agent (or you) implement: kind, owner, done (`dv_worklist.json`) | regions are still open |
 | `tb` | **Conformance** | where the released RTL differs from the contract, and the validation findings (`dut_integration.json`, `dv_validation.json`) | a finding has severity error |
 | `prepare` | **Programs** | each test that loads files: ready / missing / external / not built, the files (`sw_manifest.json`) | a test's files are not ready |
@@ -261,6 +322,6 @@ The tables are empty (with a note on what writes them) until the step has run.
 
 ## Not in this flow
 
-- Importing testbench / test files: the importer sorts them (`core/importer.py` kind `tb`), but the flow does not take them yet, so they are reported as not imported.
+- Importing a testbench for the UVM kind, or one the plain kind did not make (see "Importing a testbench"): reported as not imported.
 - Formal, functional coverage closure, `sva`, `verify` and `doc` of the former VLSIT flow: no assertions step, no RTM / mutation testing, no generated specification
   document.

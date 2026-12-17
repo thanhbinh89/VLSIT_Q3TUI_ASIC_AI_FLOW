@@ -115,10 +115,11 @@ def top_sections(docs: list[tuple[str, str]], patterns: list[str] | tuple[str, .
 # -- what a file is built from --------------------------------------------------------------------------------------------------
 
 def plan_entry(c: dict) -> dict:
-    """A test plan entry as compared: text normalised, the REQ ids as a set, the `selected` flag (it follows the parameters) left out."""
+    """A test plan entry as compared: text normalised, the REQ ids as a set, what is not the planner's left out (`selected` follows the
+    parameters, `origin` says where an entry of a project with an imported testbench comes from)."""
     out = {}
     for k, v in c.items():
-        if k == "selected":
+        if k in ("selected", "origin", "origin_note"):
             continue
         if k == "req_ids":
             v = sorted(v or [])

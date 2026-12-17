@@ -3,6 +3,9 @@
 The plan of the plain SystemVerilog testbench, as a step of its own so it can be reviewed (gate: human) before the testbench is written and so a
 changed plan reaches `tb` as a changed input (only the test cases that changed are rewritten). The UVM testbench (`testbench: uvm`) plans its tests in the verification contract instead.
 
+A plan imported with a testbench (`q3tui import … --kind tb`, `imported.py`) is the plan to go on from: code takes it into this project's REQ ids, the LLM is
+asked only for what the spec changed (a requirement with another text: an update of the plan) or the plan does not cover.
+
 Independence as for `tb`: the stage sees the spec, the requirements and the configuration only (deny_dirs on the RTL and the SVA).
 Code: numbering and names of the test cases, unknown REQ ids dropped, conditional test cases by parameter, REQ coverage (an uncovered REQ is asked
 for again, then becomes a blocking question). The LLM only plans. Changes propagate as updates: the plan is made again when a requirement, a
@@ -14,9 +17,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from q3tui.core.project import read_json, sha256_json, write_json
+from q3tui.flows.dv.plain import imported as tb_imp
+from q3tui.flows.dv.plain import inputs as tb_in
 from q3tui.flows.dv.plain import plan as tb_plan
 from q3tui.flows.dv.plain import task as tb_prompts
-from q3tui.flows.dv.plain.plan import TbPlan
+from q3tui.flows.dv.plain.plan import TbCase, TbExcluded, TbPlan
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.spec.lib.base import VlsitStep
 from q3tui.llm.runtime import Stage
@@ -38,7 +43,9 @@ class PlainPlan(VlsitStep):
 
     def inputs(self, engine) -> list[Path]:
         p = engine.project
-        return [*p.spec_documents(), artifacts.path(p, "structured_spec.json"), artifacts.path(p, "final_config.json"), self._q_paths(engine)[1]]
+        imported = engine.import_record_path("tb")  # (a testbench imported with its plan; only once there is one)
+        return [*p.spec_documents(), artifacts.path(p, "structured_spec.json"), artifacts.path(p, "final_config.json"), self._q_paths(engine)[1],
+                *([imported] if imported.is_file() else [])]
 
     def outputs(self, engine) -> list[Path]:
         return [f for f in (artifacts.path(engine.project, PLAN), self._q_paths(engine)[2]) if f.is_file()]
@@ -61,13 +68,13 @@ class PlainPlan(VlsitStep):
         return [lay.rtl, lay.sva, p.model_dir, p.arch_dir, p.rtl_dir, p.tb_dir]  # independence: spec + requirements only
 
     async def _plan(self, ctx: StepContext, lay, spec: dict, params: dict, top: str | None, spec_files: list[str], answers: dict, settled: str,
-                    feedback: list[str], previous: list[dict] | None, changes: list[str], uncovered: list[str]) -> TbPlan:
+                    feedback: list[str], previous: list[dict] | None, changes: list[str], uncovered: list[str], imported: bool) -> TbPlan:
         reqs = [(r["req_id"], r.get("category", ""), r.get("text", "")) for r in spec.get("requirements", []) if r.get("req_id")]
         res = await ctx.llm(Stage(
             name="tb_plan", system_prompt=tb_prompts.PLAN_SYSTEM, cwd=ctx.project.root, builtin_tools=["Read", "Grep", "Glob"],
             output_model=TbPlan, deny_dirs=self._deny(ctx, lay), max_turns=ctx.cfg.tb.max_turns,  # (stage name `tb_plan`: the verifier role's stage family)
             prompt=tb_prompts.plan_prompt(reqs=reqs, params=params, spec_files=spec_files, top=top, previous=previous, changes=changes,
-                                          answers=answers, settled=settled, feedback=feedback, uncovered=uncovered)))
+                                          answers=answers, settled=settled, feedback=feedback, uncovered=uncovered, imported=imported)))
         return res.output
 
     def _changes(self, old_snap: dict | None, new: dict, old_answers: dict | None, answers: dict) -> list[str]:
@@ -117,26 +124,33 @@ class PlainPlan(VlsitStep):
                     "params": params, "top": top}
         plan_hash = sha256_json({**snapshot, "answers": answers})
         old = meta.get("plan") or {}
-        need = bool(ctx.regenerate or general or not old.get("cases") or old.get("hash") != plan_hash or not artifacts.path(project, PLAN).is_file())
+        imp = tb_imp.plan_of(engine.import_record("tb"))
+        taken = None  # the imported plan, when this step has not taken it yet: the plan to go on from
+        if imp and not ctx.regenerate and (meta.get("import") or {}).get("id") != imp["id"]:
+            taken = tb_imp.view(imp, reqs)
+            old = self._imported(ctx, imp, taken, snapshot, reqs, answers)
+        need = bool(ctx.regenerate or general or taken or not old.get("cases") or old.get("hash") != plan_hash or not artifacts.path(project, PLAN).is_file())
         cases: list[dict] = list(old.get("cases") or [])
         excluded: list[dict] = list(old.get("excluded") or [])  # (requirements no simulation can check, each with its reason)
         asked: list[Question] = []
         warnings: list[str] = []
         wrote = False
         if need:
-            changes = self._changes(old.get("snapshot"), snapshot, old.get("answers"), answers)
-            ctx.emit("log", message="planning the test cases …" if not cases else "updating the test plan …")
-            plan = await self._plan(ctx, lay, spec, params, top, spec_files, answers, settled, general, cases or None, changes, [])
-            norm, warnings = tb_plan.normalize(plan.test_cases, set(reqs), cases)
-            cases = [c.model_dump() for c in norm]
-            asked = list(plan.questions)
-            covered_now = {r for c in cases if tb_plan.applies(c, params) for r in c["req_ids"]}
-            excluded, w_ex = tb_plan.normalize_excluded(plan.excluded, set(reqs), covered_now)
-            warnings += w_ex
+            # (an imported plan is taken as it is unless a requirement one of its test cases checks has another text here)
+            if taken is None or general or any(r in taken.changed for c in cases for r in c["req_ids"]):
+                changes = self._changes(old.get("snapshot"), snapshot, old.get("answers"), answers)
+                ctx.emit("log", message="planning the test cases …" if not cases else "updating the test plan …")
+                plan = await self._plan(ctx, lay, spec, params, top, spec_files, answers, settled, general, cases or None, changes, [], bool(taken))
+                norm, warnings = tb_plan.normalize(plan.test_cases, set(reqs), cases)
+                cases = [c.model_dump() for c in norm]
+                asked = list(plan.questions)
+                covered_now = {r for c in cases if tb_plan.applies(c, params) for r in c["req_ids"]}
+                excluded, w_ex = tb_plan.normalize_excluded(plan.excluded, set(reqs), covered_now)
+                warnings += w_ex
             cov = tb_plan.coverage([c for c in cases if tb_plan.applies(c, params)], spec, {e["req_id"] for e in excluded})
             if cov["uncovered_req_ids"] and ctx.cfg.tb.max_fix_attempts != 0:
                 ctx.emit("warning", message=f"no test case covers {', '.join(cov['uncovered_req_ids'])}: asking for more")
-                plan = await self._plan(ctx, lay, spec, params, top, spec_files, answers, settled, general, cases, [], cov["uncovered_req_ids"])
+                plan = await self._plan(ctx, lay, spec, params, top, spec_files, answers, settled, general, cases, [], cov["uncovered_req_ids"], bool(taken))
                 norm, w2 = tb_plan.normalize(plan.test_cases, set(reqs), cases)
                 warnings += w2
                 cases = [c.model_dump() for c in norm]
@@ -146,6 +160,16 @@ class PlainPlan(VlsitStep):
                 excluded = list({e["req_id"]: e for e in [*excluded, *more]}.values())
             meta["plan"] = {"hash": plan_hash, "snapshot": snapshot, "answers": dict(answers), "cases": cases, "excluded": excluded}
             wrote = True
+        if taken:
+            meta["import"] = {"id": imp["id"], "entries": {c["tc_id"]: tb_in.short(tb_in.plan_entry(c)) for c in old["cases"]}, "notes": taken.notes,
+                              "renumbered": {r: o for r, o in taken.ids.items() if o and o != r}}
+            by = {o: [c["tc_id"] for c in cases if self._origin(meta, c).get("origin") == o] for o in ("imported-kept", "imported-changed", "new")}
+            ctx.emit("log", message=f"{len(old['cases'])} imported test case(s): {len(by['imported-kept'])} kept"
+                                    + "".join(f", {len(ids)} {word} ({tb_imp.few(ids)})" for word, ids in (("changed", by["imported-changed"]), ("new", by["new"])) if ids))
+        elif imp and ctx.regenerate:
+            meta["import"] = {"id": imp["id"]}  # (the plan is made anew: the imported one is left aside)
+        elif not imp:
+            meta.pop("import", None)
         for w in warnings:
             ctx.emit("warning", message=w)
         selected = [c for c in cases if tb_plan.applies(c, params)]
@@ -164,6 +188,40 @@ class PlainPlan(VlsitStep):
         ctx.emit("log", message=f"test plan: {len(selected)}/{len(cases)} test case(s), REQ coverage {cov['coverage_pct']}%"
                                 f" ({len(cov['covered_req_ids'])}/{cov['total_req_ids']}), {len(excluded)} requirement(s) left out of simulation")
 
+    # -- a plan imported with a testbench (imported.py) ----------------------------------------------------------------------
+
+    def _imported(self, ctx: StepContext, imp: dict, taken: tb_imp.View, snapshot: dict, reqs: dict[str, str], answers: dict) -> dict:
+        """The imported plan as the record this step goes on from: its test cases and what it leaves out of simulation in this project's REQ ids, made
+        for the requirements it had there (a text that changed is a change of the plan's inputs, as ever; a requirement it did not have is new)."""
+        for line in tb_imp.comparison(taken):
+            ctx.emit("log", message=f"imported test plan: {line}")
+        for tc, note in taken.notes.items():
+            ctx.emit("warning", message=f"{tc} (imported): {note}")
+        if ctx.engine.state.step_meta.get(self.name, {}).get("plan"):
+            ctx.project.backup([artifacts.path(ctx.project, PLAN)])
+            ctx.emit("log", message="the imported test plan replaces the one there was (backed up)")
+        cases, w = tb_plan.normalize([TbCase(**c) for c in taken.cases], set(reqs), taken.cases)
+        excluded, w_ex = tb_plan.normalize_excluded([TbExcluded(**e) for e in taken.excluded], set(reqs), {r for c in cases for r in c.req_ids})
+        for x in [*w, *w_ex]:
+            ctx.emit("warning", message=x)
+        known = set(taken.texts) | {r for r in taken.ids.values() if r} if taken.compared else set(snapshot["reqs"])
+        there = {r: [v[0], v[1], taken.texts[r] if r in taken.changed else v[2]] for r, v in snapshot["reqs"].items() if r in known}
+        return {"snapshot": {**snapshot, "reqs": there}, "answers": dict(answers), "cases": [c.model_dump() for c in cases], "excluded": excluded}
+
+    @staticmethod
+    def _origin(meta: dict, c: dict) -> dict:
+        """Where a test case of a project with an imported plan comes from, for the review: `origin` imported-kept | imported-changed (its entry, or a
+        requirement it checks: `origin_note`) | new; {} without one."""
+        imp = meta.get("import") or {}
+        if not imp.get("entries"):
+            return {}
+        was, note = imp["entries"].get(c["tc_id"]), imp["notes"].get(c["tc_id"])
+        if was is None:
+            return {"origin": "new"}
+        if not note and was == tb_in.short(tb_in.plan_entry(c)):
+            return {"origin": "imported-kept"}
+        return {"origin": "imported-changed", **({"origin_note": note} if note else {})}
+
     # -- outputs -----------------------------------------------------------------------------------------------------
 
     def _write_plan_file(self, ctx: StepContext, spec: dict, top: str | None, cases: list[dict], excluded: list[dict], params: dict, cov: dict, wrote: bool) -> None:
@@ -173,8 +231,11 @@ class PlainPlan(VlsitStep):
         gate = engine.state.gates.get(self.name)
         if gate and gate.status == "approved" and not wrote:
             md.update({k: v for k, v in (old.get("metadata") or {}).items() if k.startswith("gate_testplan")})  # unchanged: the approval stays
-        artifacts.write(project, PLAN, {"metadata": md, "test_cases": [{**c, "selected": tb_plan.applies(c, params)} for c in cases], "excluded": excluded, "coverage": cov,
-                                            "params": params},
+        meta = engine.state.step_meta.get(self.name, {})
+        imp = meta.get("import")
+        artifacts.write(project, PLAN, {"metadata": md, "test_cases": [{**c, "selected": tb_plan.applies(c, params), **self._origin(meta, c)} for c in cases],
+                                            "excluded": excluded, "coverage": cov, "params": params,
+                                            **({"import": {k: imp[k] for k in ("id", "renumbered") if k in imp}} if imp else {})},
                         check=False)
 
     def _uncovered_question(self, cov: dict, answers: dict, q_raw: list[dict]) -> list[Question]:

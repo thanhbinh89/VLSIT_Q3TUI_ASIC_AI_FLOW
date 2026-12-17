@@ -18,6 +18,8 @@ recorded in the step's meta, normalised text):
   (a question concerns the test cases it names — `tc_ids` of the stage that asked it — or its stage's; tb_top's tb_top; a compile question all),
   when a scoped change request `[tb:<TC-id>]` names it, when it uses a task, signal or macro of tb_top whose declaration changed or went
   (`gen.interface_changes`, after any write of tb_top), or when it fails the code checks. The log says why for each, and how many are kept.
+- A testbench imported from another Q3TUI project (`q3tui import … --kind tb`, `imported.py`) is adopted: an imported file with no record yet was built from what
+  its own project built it from; when that is what it would be built from here and the file passes the code checks, it is kept and recorded, without the LLM.
 """
 
 from __future__ import annotations
@@ -26,12 +28,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from q3tui.llm.runtime import Stage
-from q3tui.pipeline.base import StepContext, StepFailed
+from q3tui.pipeline.base import ImportTake, StepContext, StepFailed
 from q3tui.core.project import read_json, sha256_file, write_json
 from q3tui.steps.common import (Question, assign_question_ids, drop_settled, load_answers, render_questions, settled_block, split_feedback,
                                 used_question_ids)
 from q3tui.flows.spec.lib import artifacts
 from q3tui.flows.dv.plain import gen as tb_gen
+from q3tui.flows.dv.plain import imported as tb_imp
 from q3tui.flows.dv.plain import inputs as tb_in
 from q3tui.flows.dv.plain import plan as tb_plan
 from q3tui.flows.dv.plain import task as tb_prompts
@@ -61,6 +64,10 @@ class _Run:
     answer_sets: list[dict[str, str]] = field(default_factory=list)  # the answers as they were at each earlier time (inputs.answer_history)
     wrote: set[str] = field(default_factory=set)
     top_changed: set[str] | None = None  # (tb_top was written: the names of its interface that changed; None: anything may have)
+    imported: dict = field(default_factory=dict)  # the import record of the testbench ({}: it was not imported)
+    view: tb_imp.View | None = None  # the test plan imported with it, in this project's REQ ids
+    adopted: list[str] = field(default_factory=list)  # the imported files this run took as they are ("top", TC ids)
+    reasons: dict[str, str] = field(default_factory=dict)  # imported test cases that are written: why (their writers are told)
     llm_calls: int = 0
 
     def tb_path(self, name: str) -> Path:
@@ -102,6 +109,26 @@ class PlainTb(VlsitStep):
     def reset_files(self, engine) -> list[Path]:
         return [*self.outputs(engine), *super().reset_files(engine)]
 
+    # -- imports: a testbench made in another project is the starting point (flows/dv/plain/imported.py) ---------------
+
+    def import_dir(self, engine, kind: str) -> Path | None:
+        return self.lay(engine).tb if kind == "tb" else None
+
+    def take_import(self, engine, kind: str, files: list[Path], options: dict) -> ImportTake:
+        root, why = tb_imp.testbench_root(files)
+        if root is None:
+            return ImportTake([], refused=why)
+        record, notes = tb_imp.bring(engine.project, self.lay(engine).tb, root, options, engine.project.cfg.tb.top_sections or tb_in.TOP_SECTIONS)
+        return ImportTake([f for f in files if f.is_relative_to(root)], root, record, notes)
+
+    def on_import(self, engine, kind: str, files: list[Path]) -> None:
+        """The testbench is another one now: what its files were built from is not on record, and the step runs again (the test plan too: the import
+        record is an input of `testplan`)."""
+        meta = engine.state.step_meta.setdefault(self.name, {})
+        for k in ("top_inputs", "tc_inputs", "adopted", "top_hash", "tcs"):
+            meta.pop(k, None)
+        engine.state.steps.pop(self.name, None)
+
     def missing_input(self, engine) -> str | None:
         p = engine.project
         if not artifacts.path(p, "structured_spec.json").is_file():
@@ -110,6 +137,9 @@ class PlainTb(VlsitStep):
             return "the configuration is needed first (step config: schemas/final_config.json)"
         if not artifacts.path(p, "test_plan.json").is_file():
             return "the test plan is needed first (step testplan: schemas/test_plan.json)"
+        imp = tb_imp.plan_of(engine.import_record("tb"))
+        if imp and ((artifacts.read(p, "test_plan.json") or {}).get("import") or {}).get("id") != imp["id"]:
+            return "the test plan imported with the testbench is not taken yet (step testplan)"
         from q3tui.eda.base import ToolUnavailable
         from q3tui.eda.tools import available, binary_of, load_tools
 
@@ -163,6 +193,9 @@ class PlainTb(VlsitStep):
         run = _Run(ctx, lay, tools, spec, params, reqs, [project.rel(p) for p in project.spec_documents()],
                    (spec.get("metadata") or {}).get("top_module"), load_answers(answers_path), settled_block(engine.settled_questions(self.name)),
                    general, by_unit, meta)
+        run.imported = engine.import_record("tb") or {}
+        if (imp := tb_imp.plan_of(run.imported)) is not None:
+            run.view = tb_imp.view(imp, reqs)
         lay.tb.mkdir(parents=True, exist_ok=True)
         (lay.tb / "tests").mkdir(parents=True, exist_ok=True)
         if not run.top:
@@ -210,16 +243,35 @@ class PlainTb(VlsitStep):
         self._write_plan_file(run, cases, selected, cov, compile_info, params)
         code_questions = self._code_questions(run, cov, compile_info)
         self._write_questions(run, q_json, answers_path, q_md, code_questions)
-        ctx.unchanged = not run.wrote and compile_info["status"] in ("pass", "skipped")
+        ctx.unchanged = not run.wrote and not run.adopted and compile_info["status"] in ("pass", "skipped")
         ctx.emit("log", message=f"testbench: {len(selected)}/{len(cases)} test case(s), REQ coverage {cov['coverage_pct']}%"
                                 f" ({len(cov['covered_req_ids'])}/{cov['total_req_ids']}), compile {compile_info['status']}")
+
+    # -- an imported testbench: its files are adopted (imported.py) ------------------------------------------------------
+
+    def _unseen_import(self, run: _Run, path: Path, recorded: bool) -> bool:
+        """An imported file as the import brought it that this step has neither adopted nor written yet."""
+        sha = (run.imported.get("files") or {}).get(run.ctx.project.rel(path))
+        return not recorded and sha is not None and path.is_file() and sha256_file(path) == sha
+
+    def _adopt(self, run: _Run, unit: str, path: Path) -> None:
+        run.adopted.append(unit)
+        run.meta.setdefault("adopted", {})[unit] = sha256_file(path)  # (the file as it was taken: what is written later is not the imported one)
+
+    def _origin(self, run: _Run, c: dict) -> dict:
+        """Where the file of a test case comes from, in a project with an imported testbench: `origin` imported-kept | written (it came with the import
+        and was written or changed here) | new."""
+        if not run.imported:
+            return {}
+        p = run.tc_path(c)
+        kept = p.is_file() and (run.meta.get("adopted") or {}).get(c["tc_id"]) == sha256_file(p)
+        return {"origin": "imported-kept" if kept else "written" if run.ctx.project.rel(p) in run.imported["files"] else "new"}
 
     # -- tb_top --------------------------------------------------------------------------------------------
 
     def _top_now(self, run: _Run) -> dict:
         p = run.ctx.project
-        docs = [(p.rel(d), d.read_text() if d.suffix in (".md", ".txt") else sha256_file(d)) for d in p.spec_documents()]  # (a PDF: as a whole)
-        secs = tb_in.top_sections(docs, run.ctx.cfg.tb.top_sections or tb_in.TOP_SECTIONS)
+        secs = tb_in.top_sections(tb_imp.documents(p.spec_documents(), p.rel), run.ctx.cfg.tb.top_sections or tb_in.TOP_SECTIONS)
         return tb_in.top_inputs(run.top, run.params, run.answers, run.scopes, secs)
 
     def _top_built(self, run: _Run, now: dict, before: str) -> dict | None:
@@ -242,18 +294,25 @@ class PlainTb(VlsitStep):
         now = self._top_now(run)
         before = path.read_text() if path.is_file() else ""
         built = self._top_built(run, now, before)
+        imported = self._unseen_import(run, path, built is not None)
+        if imported:
+            built = tb_imp.made_from(tb_imp.plan_of(run.imported) or {}, now)
         changes = tb_in.top_changes(built, now) if built is not None else []
         requests = run.by_unit.get("top", [])
         problems = "\n".join(f"- {p}" for p in tb_gen.top_problems(before)) if before else ""
         # written in full only when nothing smaller fits; else a small session on tb_top.sv with what changed and its change requests (a monitor
         # the simulation triage found wrong): the test cases stay unless they use a task / signal / macro whose declaration changed
         full = ("regenerate" if ctx.regenerate else "a change request for the whole step" if run.general else "no tb_top.sv yet" if not before
+                else f"imported, does not pass the checks: {'; '.join(tb_gen.top_problems(before))}" if problems and imported
                 else "it does not meet the framework contract" if problems else "what it was built from is not on record" if built is None
-                else "the DUT top module changed" if built.get("top") != now["top"] else "")
+                else "the DUT top module changed" if built.get("top") != now["top"] and not imported else "")
         if not full and not changes and not requests:
             run.meta["top_inputs"] = now
             run.meta.pop("top_hash", None)
-            ctx.emit("log", message="tb_top.sv kept: the spec sections, parameters and answers it is built from did not change")
+            if imported:
+                self._adopt(run, "top", path)
+            ctx.emit("log", message="tb_top.sv: imported — checked and kept" if imported else
+                     "tb_top.sv kept: the spec sections, parameters and answers it is built from did not change")
             return
         if full:
             ctx.emit("log", message=f"writing tb_top.sv ({full}) …")
@@ -261,7 +320,7 @@ class PlainTb(VlsitStep):
                 path=project.rel(path), top=run.top, params=run.params, spec_files=run.spec_files, answers=run.answers, settled=run.settled,
                 feedback=[*run.general, *requests], problems=problems, existing=bool(before), cases=selected), [path]))
         else:
-            ctx.emit("log", message="updating tb_top.sv: " + "; ".join([*changes, *(f"change request: {r}" for r in requests)]))
+            ctx.emit("log", message="updating tb_top.sv: " + "; ".join([*(["imported"] if imported else []), *changes, *(f"change request: {r}" for r in requests)]))
             res = await ctx.llm(self._write_stage(run, "tb_top_change", tb_prompts.top_change_prompt(
                 path=project.rel(path), requests=requests, changes=changes, spec_files=run.spec_files,
                 answers={q: run.answers[q] for q in run.answers if tb_in.concerned(run.scopes.get(q), tb_in.TOP)}, text=before), [path]))
@@ -317,7 +376,24 @@ class PlainTb(VlsitStep):
         for answers in run.answer_sets if old else []:
             if tb_in.legacy_tc_hash(c, run.reqs, run.params, answers) == old:
                 return {**now, "answers": tb_in.scoped_answers(answers, run.scopes, c["tc_id"])}
-        return None
+        return self._tc_made_from(run, c, now) if self._unseen_import(run, run.tc_path(c), bool(old)) else None
+
+    def _tc_made_from(self, run: _Run, c: dict, now: dict) -> dict:
+        """What the project an imported test case was made in built it from: its plan entry and the text of its requirements there. Another configuration
+        is no reason to write it again (`_adopt_cases` warns: it goes to tb_top.sv). Without a plan entry that came along: what it would be built from here."""
+        v = run.view
+        entry = next((e for e in v.cases if e["tc_id"] == c["tc_id"]), None) if v else None
+        if entry is None:
+            return now
+        return {**now, "plan": tb_in.short(tb_in.plan_entry(entry)),
+                "reqs": {r: tb_in.short(tb_in.norm_text(v.texts[r])) if r in v.texts else now["reqs"].get(r) for r in entry["req_ids"]}}
+
+    def _first_line_problems(self, run: _Run, c: dict) -> list[str]:
+        """An imported test case names the requirements of its plan entry in its first line: the entry of the project it was made in, with that project's ids."""
+        have = tb_imp.first_line_ids(run.tc_path(c).read_text())
+        want = (run.view.first.get(c["tc_id"]) if run.view else None) or c["req_ids"]
+        return [] if have is not None and set(have) == set(want) else [
+            f"its first line names {', '.join(have or []) or 'no requirement'}, its test plan entry {', '.join(want) or 'none'}"]
 
     def _tc_reasons(self, run: _Run, c: dict, now: dict) -> list[str]:
         """Why this test case is written in this run ([]: it is kept)."""
@@ -353,6 +429,30 @@ class PlainTb(VlsitStep):
             out.append(f"{p.name}: the first line must be `// {c['tc_id']} | {', '.join(c['req_ids'])}`")
         return out
 
+    def _adopt_cases(self, run: _Run, cases: list[dict]) -> None:
+        """Take imported test cases as they are: the first line gets this project's REQ ids (by code; the rest of the file stays as it is)."""
+        ctx, files = run.ctx, {}
+        for c in cases:
+            text = run.tc_path(c).read_text()
+            if run.view and set(tb_imp.first_line_ids(text) or []) != set(c["req_ids"]):
+                files[run.tc_path(c)] = tb_imp.with_first_line(text, run.view.ids)
+        ctx.project.backup(list(files))
+        for p, text in files.items():
+            p.write_text(text)
+        for c in cases:
+            self._adopt(run, c["tc_id"], run.tc_path(c))
+        ids = [c["tc_id"] for c in cases]
+        ctx.emit("log", message=f"{tb_imp.ranges(ids)}: imported — checked and kept" + (f" ({len(ids)})" if len(ids) > 2 else ""))
+        if files:
+            moved = [f"{r} → {o or 'dropped'}" for r, o in run.view.ids.items() if o != r]
+            ctx.emit("log", message=f"the first line of {len(files)} of them names this project's requirement ids now ({tb_imp.few(moved)}); ids in their "
+                                    "comments and messages stay as they were")
+        there = tb_imp.made_from(tb_imp.plan_of(run.imported) or {}, {"top": None, "params": run.params, "answers": {}, "sections": {}})["params"]
+        other = [f"{k} = {run.params.get(k)} (was {there.get(k)})" for k in sorted(set(there) | set(run.params)) if there.get(k) != run.params.get(k)]
+        if other:
+            ctx.emit("warning", message=f"another configuration than the imported testbench was made for: {tb_imp.few(other)} — its test cases are kept: they must "
+                                        "follow the configuration through tb_top.sv, or ask for the change ([tb:TC-…] …)")
+
     async def _write_cases(self, run: _Run, selected: list[dict]) -> None:
         import anyio
 
@@ -360,19 +460,30 @@ class PlainTb(VlsitStep):
         records = run.meta.setdefault("tc_inputs", {})
         legacy = run.meta.get("tcs") or {}  # (an older Q3TUI's hashes: taken over as each test case gets its record)
         todo: list[tuple[dict, dict]] = []
+        adopt: list[dict] = []  # the imported test cases taken as they are
         for c in selected:
             now = self._tc_now(run, c)
+            imported = self._unseen_import(run, run.tc_path(c), c["tc_id"] in records or c["tc_id"] in legacy)
             why = self._tc_reasons(run, c, now)
-            if not why:
+            if imported:
+                bad = self._tc_problems(run, c) or self._first_line_problems(run, c)
+                why = [f"imported{', does not pass the checks: ' + '; '.join(bad) if bad else ''}", *why] if why or bad else []
+            elif not why:
                 # (a test case file that changed outside this step or fails the code checks is repaired too)
                 why = [f"code check: {p}" for p in self._tc_problems(run, c)[:1]]
             if why:
                 todo.append((c, now))
                 if not (ctx.regenerate or run.general):
                     ctx.emit("log", message=f"{c['tc_id']}: {'; '.join(why)}")
+                    if imported:
+                        run.reasons[c["tc_id"]] = "; ".join(why)
             else:
                 records[c["tc_id"]] = now
                 legacy.pop(c["tc_id"], None)
+                if imported:
+                    adopt.append(c)
+        if adopt:
+            self._adopt_cases(run, adopt)
         for tc in [t for t in records if t not in run.known]:  # (no longer in the test plan)
             records.pop(tc)
         if not legacy:
@@ -396,7 +507,8 @@ class PlainTb(VlsitStep):
                 res = await ctx.llm(self._write_stage(run, f"tb_g{k + 1}", tb_prompts.group_prompt(
                     cases=cs, paths=paths, reqs=run.reqs, params=run.params, spec_files=run.spec_files, top_path=top_path,
                     answers=run.answers, settled=run.settled, feedback=fb, problems="",
-                    existing={c["tc_id"] for c in cs if run.tc_path(c).is_file()}), [run.tc_path(c) for c in cs]))
+                    existing={c["tc_id"] for c in cs if run.tc_path(c).is_file()},
+                    imported={c["tc_id"]: run.reasons[c["tc_id"]] for c in cs if c["tc_id"] in run.reasons}), [run.tc_path(c) for c in cs]))
                 run.llm_calls += 1
                 run.asked[f"g{k + 1}"] = res.output.questions if res.output else []
                 run.asked_tcs[f"g{k + 1}"] = [c["tc_id"] for c in cs]
@@ -518,19 +630,30 @@ class PlainTb(VlsitStep):
             tcs.append({
                 "tc_id": c["tc_id"], "name": c["name"], "title": c["name"], "description": c.get("description", ""),
                 "req_ids": c["req_ids"], "selected": sel, "conditional_param": c.get("conditional_param"),
-                **({"file": project.rel(run.tc_path(c))} if sel else {}),
+                **({"file": project.rel(run.tc_path(c)), **self._origin(run, c)} if sel else {}),
                 "compile_status": ("not selected" if not sel else "fail" if fname in bad_files else
                                    "skipped" if compile_info["status"] == "skipped" else "pass" if compile_info["status"] == "pass" else "fail")})
         old = artifacts.read(project, "selected_testplan.json") or {}
         md = {"ip_name": (run.spec.get("metadata") or {}).get("ip_name") or run.top or "", "phase": 4,
               "gate_4_approved": False, "gate_4_at": None}
-        if run.ctx.engine.state.gates.get(self.name) and run.ctx.engine.state.gates[self.name].status == "approved" and not run.wrote:
+        if run.ctx.engine.state.gates.get(self.name) and run.ctx.engine.state.gates[self.name].status == "approved" and not run.wrote and not run.adopted:
             md.update({k: v for k, v in (old.get("metadata") or {}).items() if k.startswith("gate_4")})  # unchanged: the approval stays
         data = {"metadata": md, "test_cases": tcs,
                 "coverage": cov,
                 "compile_check": {"tool": compile_info["tool"], "status": compile_info["status"], "error_count": compile_info["error_count"]},
-                "result_format": tb_gen.RESULT_FORMAT, "filelist": project.rel(run.lay.tb / "filelist.f")}
+                "result_format": tb_gen.RESULT_FORMAT, "filelist": project.rel(run.lay.tb / "filelist.f"),
+                **({"dut_references": self._dut_references(run)} if run.imported else {})}
         artifacts.write(project, "selected_testplan.json", data)
+
+    def _dut_references(self, run: _Run) -> list[dict]:
+        """An imported testbench was written elsewhere: where it looks into the DUT past its ports is reported (the testbench checks a black box)."""
+        ctx, project = run.ctx, run.ctx.project
+        files = [p for p in sorted(run.lay.tb.rglob("*")) if p.is_file() and p.suffix in (".sv", ".svh", ".v", ".vh")]
+        refs = tb_gen.dut_references({project.rel(p): p.read_text(errors="replace") for p in files}, run.top)
+        if refs:
+            ctx.emit("warning", message=f"{len(refs)} reference(s) of the imported testbench look into the DUT past its ports ({tb_imp.few([f'{Path(r["file"]).name}:'
+                                        f'{r["line"]} {r["ref"]}' for r in refs], 5)}): the testbench checks a black box — a change request takes one out ([tb:TC-…] …)")
+        return refs
 
     def _code_questions(self, run: _Run, cov: dict, compile_info: dict) -> list[Question]:
         out = []

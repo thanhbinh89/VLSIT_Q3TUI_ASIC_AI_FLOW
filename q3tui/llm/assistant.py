@@ -307,12 +307,14 @@ def assistant_tools(host: AssistantHost) -> list[SdkMcpTool]:
 
     @add("import_file", "Import the user's own files: a file or a whole folder (a reference project). kind all (default for a "
          "folder): code sorts it into spec documents (→ spec/), RTL (→ the rtl step, which checks it against the flow's RTL "
-         "rules and updates what does not follow them), testbench / tests and SVA (→ references the tb / sva steps port "
-         "into the flow's format); scripts and filelists are left out. kind spec|rtl|tb|sva imports only that kind.",
-         _schema({"kind": ("string", "all | spec | rtl | tb | sva"), "path": ("string", "a file or a folder")}, ["kind", "path"]),
+         "rules and updates what does not follow them), testbench / tests (→ the dv flow's tb step, which adopts a plain testbench Q3TUI made in another "
+         "project, with its test plan) and SVA (taken by no flow now); scripts and filelists are left out. kind spec|rtl|tb|sva imports only that kind.",
+         _schema({"kind": ("string", "all | spec | rtl | tb | sva"), "path": ("string", "a file or a folder"),
+                  "plan": ("string", "with a testbench: its test plan file, when it is not schemas/test_plan.json of the project it lies in"),
+                  "req_map": ("string", "with a testbench: a JSON file {its REQ id: this project's REQ id}")}, ["kind", "path"]),
          scope=lambda a: (a["kind"], "replace the files of"))
     async def _import(a):
-        return ops.import_files(a["kind"], a["path"])
+        return ops.import_files(a["kind"], a["path"], a.get("plan") or None, a.get("req_map") or None)
 
     # -- gates, VLSIT review, asking the user --------------------------------------------------------
     @add("gates", "Every review gate of the flow with its mode (human | auto | auto_answer | none) and state.", none)

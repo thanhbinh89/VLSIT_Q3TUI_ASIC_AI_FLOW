@@ -37,21 +37,24 @@ A model that puts a table into an invented field of the template gets it moved i
 ### Importing your own project (Q3TUI extension; VLSIT has no import)
 
 Code (`core/importer.py`, no LLM) sorts a folder by its folder names (`rtl/ src/ hdl/` · `doc(s)/`) and, for HDL files outside
-such folders, by their content. Only two kinds are imported: spec documents and RTL. Testbench, test and SVA files (folders
+such folders, by their content. Testbench, test and SVA files (folders
 `tb/ sim/ test(s)/ verif/ env/ sva/ assert*/ formal/`; content `bind` / `assert property`, classes, programs, `$finish`,
-UVM/VMM/SVT) and the documents of a test environment are recognised only to keep them out of the RTL; scripts, Makefiles,
-filelists and images likewise: all are listed as left out. Each kind goes to the step that takes it (`StepDef.import_dir`); a
+UVM/VMM/SVT) and the documents of a test environment are kept out of the RTL; scripts, Makefiles,
+filelists and images are listed as left out. Each kind goes to the step that takes it (`StepDef.import_dir`), which says what of it it takes and what comes
+along (`StepDef.take_import`, before anything is copied: an import that cannot be done changes nothing); a
 kind no step of the flow takes is reported, not copied. Re-importing a kind replaces its previous import (backed up). In the
-spec flow only spec documents are taken; the `rtl` flow also takes RTL.
+spec flow only spec documents are taken; the `rtl` flow also takes RTL, the `dv` flow a plain testbench. SVA is taken by no flow now.
 
 | Kind | Goes to | What the flow does with it |
 |---|---|---|
 | spec documents | `spec/ref/` (name clashes get their folder as prefix) | references: the `spec` step's LLM **ports** them into `spec/spec.md` with the template's predefined sections (Overview, Key Features, Parameters `PARA_*`, Interface, …): it reads every document itself (text in the prompt as it is, HTML / PDF with its Read tool — no conversion by code), carries every fact over, keeps module and port names, names parameters by the template (original name noted), and marks what the documents do not cover TBD + a question; the review pass checks it against them. No intent is needed. A re-import updates only the sections the changed documents affect. Only the spec step reads `spec/ref/`; later steps read the ported spec. Documents that were taken as the spec before (identical copies in `spec/`) become references. `--spec FILE` still takes a document as the spec as it is |
 | RTL (rtl flow) | the rtl step's own folder | its module names, hierarchy, top and ports (pyslang, at import time: `.q3tui/imports/rtl.json`) are given to `parse` as fact: the module map **is** the imported RTL (`fit_to_design`), a requirement on another module goes to the top. The `rtl` step of the rtl flow then **checks** each imported module (rules, REQ tags, lint) instead of writing it, see [rtl-flow.md](rtl-flow.md) |
+| testbench (dv flow, plain kind: a testbench Q3TUI made in another project) | `src/tb/`, its structure kept | **adopted** with its test plan (`schemas/test_plan.json` of the project it lies in, or `--plan FILE`): `testplan` starts from the plan, `tb` keeps the files that are still right and pass its checks, only what this project's spec changes or does not cover goes to the LLM; `--req-map FILE` says which requirement is which. See [dv-flow.md](dv-flow.md) "Importing a testbench" |
 
 An integration project (a parent that assembles sub-IPs which are Q3TUI projects themselves) lists them in `pipeline.step_options.rtl.child_projects` instead: `q3tui import --kind rtl` makes the imported RTL the whole design and lets the `rtl` step edit it, a child's RTL is copied read-only ([rtl-flow.md](rtl-flow.md) "Child projects"). With child projects `parse` keeps the spec's module map and top (no `fit_to_design`) and moves the requirements mapped to a child module to the own module that instantiates it, else the top.
 
-The folder imported from, when it lies inside the project (e.g. `ref/<project>/`), is denied to every stage.
+The folder imported from, when it lies inside the project (e.g. `ref/<project>/`), is denied to every stage, with the project a testbench folder belongs to; the project's own folder
+imported in place (`src/tb`) is not.
 
 ## Sessions
 

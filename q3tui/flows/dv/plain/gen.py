@@ -116,6 +116,74 @@ def rtl_files(project_root: Path, rtl_dir: Path) -> list[Path]:
     return sorted(p.resolve() for p in rtl_dir.glob("*.sv")) if rtl_dir.is_dir() else []
 
 
+# -- the black box: what of the testbench looks into the DUT -----------------------------------------------------------------------
+
+_NOT_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
+_MACRO_ARGS = re.compile(r"`define\s+\w+\(([^)]*)\)")
+
+
+def _code(text: str) -> str:
+    """The text with its comments and strings blanked: every line keeps its number."""
+    return _NOT_CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
+def _connections(text: str, i: int) -> tuple[set[str], bool, int]:
+    """The `.name(…)` connections of the list that opens with the `(` at `i`: (the names, whether it has a `.*`, the index after its `)`)."""
+    names, star, depth, k = set(), False, 0, i
+    while k < len(text):
+        ch = text[k]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if not depth:
+                return names, star, k + 1
+        elif ch == "." and depth == 1:
+            m = re.compile(r"\.\s*([A-Za-z_]\w*|\*)").match(text, k)
+            if m and not re.search(r"[\w\])]\s*$", text[i:k]):  # (not the dot of a signal's own member)
+                star = star or m.group(1) == "*"
+                names.add(m.group(1))
+                k = m.end() - 1
+        k += 1
+    return names, star, k
+
+
+def dut_instances(tb_top: str, top: str) -> dict[str, set[str] | None]:
+    """The instances of the DUT in tb_top.sv (as `_code`): instance → the ports and parameters it names (None: connected with `.*`, not known)."""
+    out: dict[str, set[str] | None] = {}
+    for m in re.finditer(rf"\b{re.escape(top)}\b\s*(#\s*(?=\())?", tb_top):
+        i, names = m.end(), set()
+        if m.group(1):
+            names, _, i = _connections(tb_top, i)
+        inst = re.compile(r"\s*([A-Za-z_]\w*)\s*(?=\()").match(tb_top, i)
+        if inst:
+            ports, star, _ = _connections(tb_top, inst.end())
+            out[inst.group(1)] = None if star else names | ports
+    return out
+
+
+def dut_references(texts: dict[str, str], top: str | None) -> list[dict]:
+    """Where the testbench looks into the DUT past its ports (`u_dut.<instance>.<signal>`, `u_dut.<register>`), which a black-box check never does:
+    [{file, line, ref}]. Not a port or parameter the instance is connected by name (`u_dut.o_y`), nor an argument of a macro in its body (`$bits(u_dut.p)`).
+    `texts`: file → text, tb_top.sv among them."""
+    code = {f: _code(t) for f, t in texts.items()}
+    tb_top = next((t for f, t in code.items() if Path(f).name == "tb_top.sv"), "")
+    insts = dut_instances(tb_top, top) if top else {}
+    if not insts:
+        return []
+    index = r"(?:\s*\[[^\]\n]*\])*"
+    path = re.compile(rf"\b({'|'.join(map(re.escape, insts))})\s*\.\s*([A-Za-z_]\w*){index}((?:\s*\.\s*[A-Za-z_]\w*{index})*)")
+    out = []
+    for f, t in code.items():
+        args = {a.split("=")[0].strip() for m in _MACRO_ARGS.finditer(t) for a in m.group(1).split(",")}
+        for m in path.finditer(t):
+            names, below = insts[m.group(1)], bool(m.group(3))
+            if (m.group(2) in names if names is not None else not below) or (m.group(2) in args and not below):
+                continue
+            out.append({"file": f, "line": t.count("\n", 0, m.start()) + 1, "ref": re.sub(r"\s+", "", m.group(0))})
+    return out
+
+
 STAMP = "compiled.json"  # in build/sim/tb: the hash of the sources the simv was compiled from
 
 
