@@ -1168,7 +1168,8 @@ def test_fr13_d_the_triage_reads_the_rules_and_an_rtl_fix_goes_to_every_module_i
     (stage,) = [c for c in llm.calls if c.name == "dv_triage"]
     assert "## The project's RTL rules" in stage.prompt and "rtl_rule_default.md" in stage.prompt and "names those modules in `also`" in stage.prompt
     shipped = Path(next(w for w in stage.prompt.split() if w.rstrip(",").endswith("rtl_rule_default.md")).rstrip(","))
-    assert shipped.is_file() and any(Path(d).resolve() == shipped.parent.resolve() for d in stage.add_dirs)
+    assert shipped.is_file() and runtime.check_tool_paths(stage, {"file_path": str(shipped)}, "Read") is None  # (the stage's file access allows it)
+    assert runtime.check_tool_paths(stage, {"file_path": "spec/spec.md"}, "Read") is None
     reqs = Engine(Project.open(tmp_path), flow=flows.load_flow("rtl")).state.feedback["rtl"]
     assert sorted(r.split("]")[0] + "]" for r in reqs) == ["[rtl:leaf_a]", "[rtl:leaf_b]"]              # (the unknown module is left out)
     assert all("This fix spans leaf_b, leaf_a" in r and "which the project's RTL rules forbid: make the fix within them" in r for r in reqs)
