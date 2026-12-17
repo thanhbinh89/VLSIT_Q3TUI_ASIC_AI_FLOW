@@ -41,6 +41,20 @@
   `q3tui rekey` (there) or `q3tui rekey --from <where they ran>` (in a copy) re-records them, changing only their inputs hash. Any
   other input outside the project keeps its absolute path; `q3tui status` names it on a step that is out of date ("inputs hashed
   by absolute path: …"). docs/spec/pipeline.md "Changes propagate…" (8), rtl-flow.md "Child projects".
+- Importing a plain testbench (FR-DDR-01): `q3tui --flow dv import X/src/tb --kind tb` takes a testbench the dv flow made in another
+  project, with its test plan (`schemas/test_plan.json` of X, or `--plan FILE`). `testplan` starts from the plan, without the LLM when
+  every requirement is the same here and covered; `tb` keeps each test case and `tb_top.sv` that were made for the same inputs and pass its
+  checks, and writes the others with the reason in the log. Requirements are compared by their texts, since `parse` numbers them per
+  project: the same text under another id is renumbered by code, another text is a change, `--req-map FILE` says which is which. Each test
+  case is marked imported-kept / imported-changed / written / new (test plan, Test cases tab, test report); references from the imported
+  testbench into the DUT are reported. The TUI (`/import`) and the assistant (`import_file`) take the same options. The project's own
+  `src/tb` can be imported in place (a checkout without `.q3tui/`). The UVM kind takes no testbench, and says so.
+  docs/spec/dv-flow.md "Importing a testbench".
+- Test plan updates (FR-DDR-01): when changed requirements are all an update of the plain test plan is for, or more test cases are asked
+  for, the entries the planner only words anew (same name, requirements and condition) stay as they were, so `tb` does not write their test
+  cases again. docs/spec/dv-flow.md "The plain kind".
+- Compile defines for the plain testbench (FR-DDR-01): the `tb` option `defines` (`{NAME: value or "${PARAM}"}`, values from
+  `final_config.json`) goes into the compile's file lists; a changed one compiles again without the LLM. docs/spec/dv-flow.md.
 
 ## 0.1.0 — 2026-10 (Beta)
 
