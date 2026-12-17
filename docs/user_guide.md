@@ -162,6 +162,11 @@ To try it on something that exists, copy `examples/apb_slave` (an intent only, f
 `examples/axi4_sram_ctrl` (the dv flow), and run `q3tui` in the copy. `q3tui status` shows every step, its review gate and open
 questions without opening the TUI; `q3tui run` is the same as `r`.
 
+**In git.** `q3tui init` writes a `.gitignore` that leaves out `build/` and `.q3tui/`. When you work on the project in more than one checkout (git
+worktrees, a colleague's clone), keep the state of the steps too: replace its `.q3tui/` line by `.q3tui/*`, `!.q3tui/pipeline.json` and
+`!.q3tui/imports/`, and commit these two with the files of each run. The other checkout then goes on from there; without them every step is pending
+there, and the LLM is asked again for what is done. Details: [project-layout.md](spec/project-layout.md) "A project in git".
+
 **Starting point — a spec, or just an intent:**
 - **A spec file** in `spec/` (Markdown, or a PDF) — `parse` reads it as-is.
 - **An intent only** (`spec/intent.md`, a short paragraph of what you want built) — the `spec` step drafts a
@@ -601,6 +606,7 @@ Settings come from `./q3tui.yaml` over `~/.q3tui/q3tui.yaml` ([§6](#6-settings)
 | A gate will not approve | Open the Questions tab (`o`) and unconfirmed review items ([§4](#4-gates-and-review)); `/approve --force` only when you have judged it fine. |
 | A step re-ran something you did not expect | Everything is content-hashed: check what changed (`q3tui history diff`). `format` asks before touching a file you edited. |
 | An integration project reads `parse` / `rtl` **stale** in another checkout or copy, nothing changed | Its steps were recorded before Q3TUI named child project files by their `child_projects` entry (FR-14). Run `q3tui rekey` where its flows ran, then copy; or in the copy, `q3tui rekey --from <the project's folder where its flows ran>`. A step still stale names any input hashed by its absolute path in `q3tui status`. |
+| Every step is **pending** in another checkout or worktree | Its `.q3tui/` is not in git: keep `.q3tui/pipeline.json` and `.q3tui/imports/` ([§2](#2-start-a-project), "In git"). |
 | Cost is higher than expected | `q3tui cost`, `q3tui stats`; use a cheaper model per step, `llm.max_budget_usd`, or `llm.effort: low`. |
 | Wrong state, want to start a step over | `q3tui reset STEP` (your hand-written files and `reviews/` are kept). |
 

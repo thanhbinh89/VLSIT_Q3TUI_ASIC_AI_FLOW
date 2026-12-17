@@ -8,7 +8,7 @@ it any time). Internal state lives in `.q3tui/`. A step names no folder: it asks
 ```text
 <project>/
 ├── q3tui.yaml              ← optional project config (overrides ~/.q3tui/q3tui.yaml)                        yours
-├── .gitignore              ← written by `q3tui init`: build/ and .q3tui/
+├── .gitignore              ← written by `q3tui init`: build/ and .q3tui/ (to keep the state of the steps too: "A project in git")
 ├── config/                 ← what you configure                                                             yours
 │   ├── tools.json              tools by role (docs/spec/flows.md): the one place every flow reads; `q3tui tools init` writes it
 │   ├── pdks.json               your standard-cell libraries (the ASIC flow's catalog; same id replaces a built-in)
@@ -43,6 +43,7 @@ it any time). Internal state lives in `.q3tui/`. A step names no folder: it asks
 │   └── sanity/                 the CDC / RDC setup and waive scripts, the tool's raw reports
 └── .q3tui/                 ← internal; never visible to LLM stages; safe to delete (loses history)
     ├── pipeline.json           ← step states, gates, input/output hashes, step_meta, answers, change requests
+    ├── imports/<kind>.json     ← what the last import of a kind brought in ("Entry points")
     ├── cache/                  ← stage checkpoints (cache/stages/<step>/), parsed design
     ├── team/roles.json         ← persistent LLM sessions (flow / team roles)
     ├── prompts/<step>.md       ← the built-in prompt of each stage as last run
@@ -89,6 +90,32 @@ at open gates. One process runs a flow at a time (`.q3tui/run.<flow>.lock`; the 
 while another process runs that flow follows it read-only); runs of different flows go on at the
 same time (pipeline.md "Runs of several flows").
 
+## A project in git
+
+Commit what is yours and what is generated; `build/` is disposable. Of `.q3tui/`, two entries say what was done. Keep them in git as well when the
+project is worked on in more than one checkout (git worktrees, another person's clone):
+
+```text
+build/
+.q3tui/*
+!.q3tui/pipeline.json
+!.q3tui/imports/
+```
+
+A checkout that has them goes on from where the project was. Its files are the ones the records were made for, and the hashes do not depend on where the
+project is ([pipeline.md](pipeline.md) "Changes propagate…", 8), so a finished step is up to date and does not run again. Run a flow there once to mark it
+`passed/<flow>` in that checkout's own history: it finds its steps up to date and calls no LLM (an integration project asks each child for the mark of its
+rtl flow). The import records name the folder imported from relative to the project (`Project.ref`; FR-DDR-02), so it stays denied to the LLM stages
+there too.
+
+Without them (`q3tui init` ignores all of `.q3tui/`) every step is pending in another checkout: `spec` revises the whole spec when there is an intent,
+`parse` reads the spec again, and `tb` writes the testbench again unless it is imported in place ([dv-flow.md](dv-flow.md) "Importing a testbench").
+
+Commit them after a run, not during one, with the files that run wrote, and when its steps are done: the record of a failed step has its error message,
+which can name paths of the machine. Nobody edits them: when both sides of a merge changed `pipeline.json`, take one
+side's and run the flow; a step whose files are not the ones of that record runs again (as an update). The rest of `.q3tui/` stays on its machine: history, caches, run logs, backups,
+sessions, work directories.
+
 ## Entry points: bring your own artifacts
 
 A file you provide counts as the output of its step. That step is marked
@@ -102,7 +129,7 @@ A file you provide counts as the output of its step. That step is marked
 | a plain testbench Q3TUI made in another project | `q3tui --flow dv import X/src/tb --kind tb` | testplan: the project's test plan is the starting plan, the files that still apply are kept ([dv-flow.md](dv-flow.md) "Importing a testbench") |
 
 The assistant's `import_file` does the same (a file or a folder; kind `all | spec | rtl | tb`). What each import
-brought in is recorded in `.q3tui/imports/<kind>.json` (source, files and hashes; for RTL the module hierarchy; for a testbench its project and, under `plan`, the test plan with the
+brought in is recorded in `.q3tui/imports/<kind>.json` (the folder it came from, relative to the project; files and hashes; for RTL the module hierarchy; for a testbench its project and, under `plan`, the test plan with the
 requirements, parameters and spec sections it was made for): steps
 list it as an input, so a re-import makes them stale.
 

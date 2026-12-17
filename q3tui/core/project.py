@@ -176,6 +176,14 @@ class Project:
         except ValueError:
             return str(path)
 
+    def ref(self, path: Path) -> str:
+        """A path as a record that goes with the project names it: relative to the project, also when it lies outside (`../x/src/tb`), so the record reads
+        the same in a checkout at another place. `self.root / ref` is the path again (so is an absolute one, as records of before have it)."""
+        try:
+            return Path(os.path.relpath(Path(path).resolve(), self.root)).as_posix()
+        except ValueError:  # (another drive)
+            return str(path)
+
     def flow_ref(self) -> str:
         """The flow this project uses (`pipeline.flow`)."""
         return self.cfg.pipeline.flow
