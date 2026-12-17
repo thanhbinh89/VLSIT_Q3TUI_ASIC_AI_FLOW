@@ -227,7 +227,7 @@ async def handle_failures(step, ctx: StepContext, failures: list[dict], rtl_dir:
     if probe is not None:
         parts += [DEBUG_RUNS, ""]
     parts.append(skillmod.index(skills, project.root))
-    outside = sorted({str(f.parent) for f in rule_files if not f.resolve().is_relative_to(project.root.resolve())})  # (the shipped rule files: readable)
+    outside = sorted({f.parent for f in rule_files if not f.resolve().is_relative_to(project.root.resolve())})  # (the shipped rule files: readable)
     stage = Stage(name="dv_triage", system_prompt=TRIAGE, prompt="\n".join(parts), cwd=project.root, builtin_tools=["Read", "Grep", "Glob"],
                   add_dirs=[*skillmod.add_dirs(skills), *(d for d in outside if d not in skillmod.add_dirs(skills))], output_model=DvTriage,
                   deny_dirs=[project.model_dir, project.arch_dir, project.src_dir / "sva"], max_turns=ctx.cfg.tb.max_turns,

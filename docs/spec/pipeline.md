@@ -457,7 +457,7 @@ the dv triage is told what changed since a failing test last passed ([history.md
 q3tui run [--intent TEXT | --intent-file F] [--spec F ...] [--import DIR ...]
               [--from STEP] [--to STEP] [--only STEP] [--regenerate STEP] [--yes]   # --yes: approve all gates
               [--auto-approve] [--auto-answer] [--spec-review/--no-spec-review]
-q3tui import PATH [--kind all|spec|rtl]   # your own project folder / files (spec-flow.md "Importing")
+q3tui import PATH [--kind all|spec|rtl|tb|sva] [--plan FILE] [--req-map FILE]   # your own project folder / files (spec-flow.md "Importing"; a testbench: dv-flow.md)
 q3tui status                     # step states, staleness, open gates
 q3tui approve STEP|all [--force] # open questions → default accepted; blocking ones must be answered
 q3tui change STEP -m "..."       # request a change; the step re-runs with it ("[rtl:a] …" paragraphs: one per unit)

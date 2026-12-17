@@ -1594,9 +1594,9 @@ class Q3TUIApp(App):
                 else:
                     self._log_line(f"LLM cost: {self.ops.cost_text()} · /cost reset to clear")
             elif cmd == "import":
-                if not args:
-                    raise EngineError("usage: /import <path> [all|spec|rtl|tb|sva]  (a folder: everything in it, sorted by code)")
-                self.ops.import_files(args[1] if len(args) > 1 else "all", args[0])  # (the summary goes to the log)
+                from q3tui.core.ops import import_args
+
+                self.ops.import_files(**import_args(args))  # (the summary goes to the log)
                 self.refresh_all()
             elif cmd == "reset":
                 if not args:

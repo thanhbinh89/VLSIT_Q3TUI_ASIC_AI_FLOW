@@ -115,10 +115,11 @@ def top_sections(docs: list[tuple[str, str]], patterns: list[str] | tuple[str, .
 # -- what a file is built from --------------------------------------------------------------------------------------------------
 
 def plan_entry(c: dict) -> dict:
-    """A test plan entry as compared: text normalised, the REQ ids as a set, the `selected` flag (it follows the parameters) left out."""
+    """A test plan entry as compared: text normalised, the REQ ids as a set, what is not the planner's left out (`selected` follows the
+    parameters, `origin` says where an entry of a project with an imported testbench comes from)."""
     out = {}
     for k, v in c.items():
-        if k == "selected":
+        if k in ("selected", "origin", "origin_note"):
             continue
         if k == "req_ids":
             v = sorted(v or [])
@@ -126,6 +127,10 @@ def plan_entry(c: dict) -> dict:
             v = norm_text(v)
         out[k] = v
     return out
+
+
+def entry_hash(c: dict) -> str:
+    return short(plan_entry(c))
 
 
 def concerned(scope: list[str] | None, unit: str) -> bool:
@@ -138,12 +143,18 @@ def scoped_answers(answers: dict[str, str], scopes: dict[str, list[str]], unit: 
 
 
 def tc_inputs(c: dict, reqs: dict[str, str], params: dict[str, str], answers: dict[str, str], scopes: dict[str, list[str]]) -> dict:
-    return {"plan": short(plan_entry(c)), "reqs": {r: short(norm_text(reqs.get(r, ""))) for r in c.get("req_ids") or []},
+    return {"plan": entry_hash(c), "reqs": {r: short(norm_text(reqs.get(r, ""))) for r in c.get("req_ids") or []},
             "params": short(params), "answers": scoped_answers(answers, scopes, c["tc_id"])}
 
 
 def top_inputs(top: str | None, params: dict[str, str], answers: dict[str, str], scopes: dict[str, list[str]], secs: dict[str, str]) -> dict:
     return {"top": top, "params": dict(params), "answers": scoped_answers(answers, scopes, TOP), "sections": dict(secs)}
+
+
+def with_taken(was: dict[str, str], now: dict[str, str], taken: set[str]) -> dict[str, str]:
+    """The parameters `was`, with the values of now for those a file takes by a compile define (`gen.taken_params`): another value of one is no change of what the file is
+    built from, it is compiled again with it."""
+    return {**{k: v for k, v in was.items() if k not in taken}, **{k: v for k, v in now.items() if k in taken}}
 
 
 def _answer_changes(old: dict, new: dict) -> list[str]:

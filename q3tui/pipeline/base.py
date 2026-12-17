@@ -22,6 +22,17 @@ class StepFailed(RuntimeError):
 
 
 @dataclass
+class ImportTake:
+    """What a step takes of the files an import found for it (`StepDef.take_import`)."""
+
+    files: list[Path]
+    base: Path | None = None  # the folder whose structure is kept (None: the files' common folder); rtl and spec go into one flat folder
+    record: dict = field(default_factory=dict)  # more of the import record (`.q3tui/imports/<kind>.json`): what came along with the files
+    notes: list[str] = field(default_factory=list)  # lines of the import's summary: what came along, what will happen with it
+    refused: str = ""  # why nothing is taken
+
+
+@dataclass
 class StepContext:
     engine: "Engine"
     emit: StepEmitter
@@ -244,6 +255,17 @@ class StepDef:
         Files imported into the step's own output folder are its starting point (it checks them and updates what does
         not follow its rules); a sub-folder of its own (e.g. src/tb/imported/) holds references it ports from."""
         return None
+
+    def refuse_import(self, engine: "Engine", kind: str) -> str | None:
+        """Why this step takes no files of `kind` as it is configured now, though it can (the dv flow's `tb` with the UVM testbench), else
+        None: the import's report gives it for files no step took."""
+        return None
+
+    def take_import(self, engine: "Engine", kind: str, files: list[Path], options: dict) -> ImportTake:
+        """What this step takes of the `files` of `kind` an import found, called before anything is copied: which files, from which folder on
+        their structure is kept, what comes along with them. `options`: the import's own (tb: `plan`, `req_map`: files). ValueError: the
+        import cannot be done, nothing is copied."""
+        return ImportTake(files)
 
     def on_import(self, engine: "Engine", kind: str, files: list[Path]) -> None:
         """Called after `files` of `kind` were imported into `import_dir` (engine state is saved afterwards)."""

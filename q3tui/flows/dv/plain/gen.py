@@ -6,6 +6,7 @@ for every failed check) and one `TC_SUMMARY total=<n> failed=<n>`."""
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 from q3tui.flows.dv.plain.plan import file_name, task_name
@@ -72,6 +73,8 @@ _ROUTINE = re.compile(r"\b(?:task|function)\b([^;]*);")
 _DEFINE = re.compile(r"`define\s+(\w+)(\([^)]*\))?")
 _DECL = re.compile(r"^\s*(?:parameter|localparam|logic|bit|reg|wire|int|integer|byte|shortint|longint|string|event|real|time)\b([^;]*);", re.M)
 _WORD = re.compile(r"`?\b[A-Za-z_]\w*\b")
+_DIRECTIVES = {"include", "define", "undef", "undefineall", "ifdef", "ifndef", "elsif", "else", "endif", "timescale", "default_nettype", "resetall", "line", "pragma",
+               "celldefine", "endcelldefine", "unconnected_drive", "nounconnected_drive", "begin_keywords", "end_keywords", "__FILE__", "__LINE__"}
 
 
 def top_interface(text: str) -> dict[str, str]:
@@ -95,12 +98,22 @@ def top_interface(text: str) -> dict[str, str]:
     return out
 
 
-def interface_changes(before: str, after: str) -> set[str] | None:
-    """The names of tb_top's interface that changed or went (None: nothing found to compare: every test case counts as affected)."""
-    old, new = top_interface(before), top_interface(after)
+def interface_changes(before: str | dict[str, str], after: str) -> set[str] | None:
+    """The names of tb_top's interface that changed or went (None: nothing found to compare: every test case counts as affected). `before`: its text, or
+    its interface as `top_interface` gave it."""
+    old, new = top_interface(before) if isinstance(before, str) else before, top_interface(after)
     if not old:
         return None
     return {n for n, sig in old.items() if new.get(n) != sig}
+
+
+def touched(changed: set[str] | None, test: Path) -> str:
+    """Why a test case file is affected by a tb_top.sv whose interface `changed` ("": it is not): it uses a task, signal or macro whose declaration changed or went,
+    or the interface could not be compared (None)."""
+    if changed is None:
+        return "tb_top.sv was written and its interface could not be compared"
+    used = sorted(changed & identifiers(test.read_text())) if changed and test.is_file() else []
+    return f"uses {', '.join(f'`{u}`' for u in used)}, whose declaration in tb_top.sv changed or went" if used else ""
 
 
 def identifiers(text: str) -> set[str]:
@@ -114,6 +127,132 @@ def rtl_files(project_root: Path, rtl_dir: Path) -> list[Path]:
         return [(project_root / ln.strip()).resolve() for ln in fl.read_text().splitlines()
                 if ln.strip() and not ln.strip().startswith(("//", "#", "+", "-"))]
     return sorted(p.resolve() for p in rtl_dir.glob("*.sv")) if rtl_dir.is_dir() else []
+
+
+# -- compile defines (the tb option `defines`) ------------------------------------------------------------------------------------
+
+_PARAM = re.compile(r"\$\{(\w+)\}")
+
+
+def compile_defines(option, params: dict[str, str]) -> dict[str, str]:
+    """The compile defines of the testbench: the tb option `defines`, {NAME: a value, or a text with `${PARAM}` for the value the configuration gives a
+    parameter; null: defined without a value}. ValueError says what cannot be."""
+    if not option:
+        return {}
+    if not isinstance(option, dict):
+        raise ValueError(f"tb option defines: {{NAME: value or \"${{PARAM}}\"}} expected, got {option!r}")
+    out = {}
+    for name, value in option.items():
+        if not re.fullmatch(r"[A-Za-z_]\w*", str(name)):
+            raise ValueError(f"tb option defines: {name!r} is not a macro name")
+        unknown = [p for p in _PARAM.findall(str(value)) if p not in params]
+        if unknown:
+            raise ValueError(f"tb option defines: {name} takes {', '.join(unknown)}, which is no parameter of final_config.json")
+        text = "" if value is None else _PARAM.sub(lambda m: params[m.group(1)], str(value))
+        if re.search(r"[\s+]", text):
+            raise ValueError(f"tb option defines: {name} = {text!r}: a value has no blanks and no `+` (it goes into the compile's file list)")
+        out[str(name)] = text
+    return out
+
+
+def defined_params(option) -> dict[str, list[str]]:
+    """The parameters of the configuration that a define brings: {parameter: the macros}."""
+    out: dict[str, list[str]] = {}
+    for name, value in option.items() if isinstance(option, dict) else ():
+        for p in _PARAM.findall(str(value)):
+            out.setdefault(p, []).append(str(name))
+    return out
+
+
+def used_macros(tb_dir: Path) -> set[str]:
+    """The macros tb_top.sv and the files next to it take from the compile: they use them, and define them at most as a default (`ifndef NAME …). Not the test cases'."""
+    files = [f for f in tb_dir.rglob("*") if f.suffix in (".sv", ".svh", ".v", ".vh") and f.parent != tb_dir / "tests"] if tb_dir.is_dir() else []
+    texts = [_COMMENT.sub(" ", f.read_text(errors="replace")) for f in files]
+    made = {m.group(1) for t in texts for m in _DEFINE.finditer(t)} - {n for t in texts for n in re.findall(r"`ifndef\s+(\w+)", t)}
+    return {n[1:] for t in texts for n in _WORD.findall(t) if n.startswith("`")} - made - _DIRECTIVES
+
+
+def taken_params(option, used: Collection[str]) -> set[str]:
+    """The parameters a testbench that uses these macros takes by a define: another value of one is compiled, its files stay as they are. (The option alone
+    changes nothing in a testbench that has the value as a number.)"""
+    return {p for p, macros in defined_params(option).items() if set(macros) & set(used)}
+
+
+def step_defines(engine) -> dict[str, str]:
+    """The defines of this project's testbench, for whichever step compiles it."""
+    from q3tui.flows.dv import uvm
+    from q3tui.flows.spec.lib import artifacts
+
+    config = artifacts.read(engine.project, "final_config.json") or {}
+    return compile_defines(uvm.tb_options(engine).get("defines"), {k: str((v or {}).get("value")) for k, v in (config.get("parameters") or {}).items()})
+
+
+# -- the black box: what of the testbench looks into the DUT -----------------------------------------------------------------------
+
+_NOT_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
+_MACRO_ARGS = re.compile(r"`define\s+\w+\(([^)]*)\)")
+
+
+def _code(text: str) -> str:
+    """The text with its comments and strings blanked: every line keeps its number."""
+    return _NOT_CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
+def _connections(text: str, i: int) -> tuple[set[str], bool, int]:
+    """The `.name(…)` connections of the list that opens with the `(` at `i`: (the names, whether it has a `.*`, the index after its `)`)."""
+    names, star, depth, k = set(), False, 0, i
+    while k < len(text):
+        ch = text[k]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if not depth:
+                return names, star, k + 1
+        elif ch == "." and depth == 1:
+            m = re.compile(r"\.\s*([A-Za-z_]\w*|\*)").match(text, k)
+            if m and not re.search(r"[\w\])]\s*$", text[i:k]):  # (not the dot of a signal's own member)
+                star = star or m.group(1) == "*"
+                names.add(m.group(1))
+                k = m.end() - 1
+        k += 1
+    return names, star, k
+
+
+def dut_instances(tb_top: str, top: str) -> dict[str, set[str] | None]:
+    """The instances of the DUT in tb_top.sv (as `_code`): instance → the ports and parameters it names (None: connected with `.*`, not known)."""
+    out: dict[str, set[str] | None] = {}
+    for m in re.finditer(rf"\b{re.escape(top)}\b\s*(#\s*(?=\())?", tb_top):
+        i, names = m.end(), set()
+        if m.group(1):
+            names, _, i = _connections(tb_top, i)
+        inst = re.compile(r"\s*([A-Za-z_]\w*)\s*(?=\()").match(tb_top, i)
+        if inst:
+            ports, star, _ = _connections(tb_top, inst.end())
+            out[inst.group(1)] = None if star else names | ports
+    return out
+
+
+def dut_references(texts: dict[str, str], top: str | None) -> list[dict]:
+    """Where the testbench looks into the DUT past its ports (`u_dut.<instance>.<signal>`, `u_dut.<register>`), which a black-box check never does:
+    [{file, line, ref}]. Not a port or parameter the instance is connected by name (`u_dut.o_y`), nor an argument of a macro in its body (`$bits(u_dut.p)`).
+    `texts`: file → text, tb_top.sv among them."""
+    code = {f: _code(t) for f, t in texts.items()}
+    tb_top = next((t for f, t in code.items() if Path(f).name == "tb_top.sv"), "")
+    insts = dut_instances(tb_top, top) if top else {}
+    if not insts:
+        return []
+    index = r"(?:\s*\[[^\]\n]*\])*"
+    path = re.compile(rf"\b({'|'.join(map(re.escape, insts))})\s*\.\s*([A-Za-z_]\w*){index}((?:\s*\.\s*[A-Za-z_]\w*{index})*)")
+    out = []
+    for f, t in code.items():
+        args = {a.split("=")[0].strip() for m in _MACRO_ARGS.finditer(t) for a in m.group(1).split(",")}
+        for m in path.finditer(t):
+            names, below = insts[m.group(1)], bool(m.group(3))
+            if (m.group(2) in names if names is not None else not below) or (m.group(2) in args and not below):
+                continue
+            out.append({"file": f, "line": t.count("\n", 0, m.start()) + 1, "ref": re.sub(r"\s+", "", m.group(0))})
+    return out
 
 
 STAMP = "compiled.json"  # in build/sim/tb: the hash of the sources the simv was compiled from
@@ -146,9 +285,10 @@ def read_stamp(work: Path) -> str | None:
         return None
 
 
-def filelists(project_root: Path, tb_dir: Path, rtl_dir: Path, work: Path, cases: list[dict]) -> tuple[Path, Path, list[Path]]:
-    """(deliverable filelist with project-relative paths, absolute one for the tool, the files in it)."""
+def filelists(project_root: Path, tb_dir: Path, rtl_dir: Path, work: Path, cases: list[dict], defines: dict[str, str] | None = None) -> tuple[Path, Path, list[Path]]:
+    """(deliverable filelist with project-relative paths, absolute one for the tool, the files in it). `defines` go first, as `+define+NAME=value`."""
     rtl = rtl_files(project_root, rtl_dir)
+    defs = "".join(f"+define+{k}{f'={v}' if v else ''}\n" for k, v in (defines or {}).items())
     # only tb_top.sv: the test cases are `include`d into it (tb_tests.svh, found through +incdir) — listed as sources of their
     # own they compile outside tb_top and cannot see its signals or tc_fail_f (a real VCS run: 10 "identifier not declared")
     tb_files = [tb_dir / "tb_top.sv"]
@@ -158,12 +298,12 @@ def filelists(project_root: Path, tb_dir: Path, rtl_dir: Path, work: Path, cases
         except ValueError:
             return str(p)
 
-    (tb_dir / "filelist.f").write_text("// Generated by Q3TUI (vlsit tb); paths relative to the project root\n"
+    (tb_dir / "filelist.f").write_text("// Generated by Q3TUI (vlsit tb); paths relative to the project root\n" + defs
                                        + "\n".join(rel(p) for p in rtl) + f"\n+incdir+{rel(tb_dir)}\n"
                                        + "\n".join(rel(p) for p in tb_files) + "\n")
     work.mkdir(parents=True, exist_ok=True)
     absf = work / "filelist_tb_abs.f"
-    absf.write_text("\n".join(str(p.resolve()) for p in rtl) + f"\n+incdir+{tb_dir.resolve()}\n"
+    absf.write_text(defs + "\n".join(str(p.resolve()) for p in rtl) + f"\n+incdir+{tb_dir.resolve()}\n"
                     + "\n".join(str(p.resolve()) for p in tb_files) + "\n")
     return tb_dir / "filelist.f", absf, [*rtl, *tb_files]
 

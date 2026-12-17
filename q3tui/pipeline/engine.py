@@ -15,7 +15,7 @@ from typing import Literal
 import anyio
 
 from q3tui.core.events import EventBus
-from q3tui.pipeline.base import StepContext, StepDef, StepFailed, checkpoint_dir
+from q3tui.pipeline.base import ImportTake, StepContext, StepDef, StepFailed, checkpoint_dir
 from q3tui.pipeline.state import GateRecord, PipelineState
 from q3tui.core.project import Project, sha256_file, sha256_json
 
@@ -1217,7 +1217,7 @@ class Engine:
         return dest
 
     def import_record(self, kind: str) -> dict | None:
-        """What the last import of `kind` brought in: {source, files: {relpath: sha}, at, (rtl) design}."""
+        """What the last import of `kind` brought in: {source, files: {relpath: sha}, at, (rtl) design, (tb) project, plan}."""
         from q3tui.core.project import read_json
 
         return read_json(self.import_record_path(kind), default=None)
@@ -1226,79 +1226,100 @@ class Engine:
         return self.project.state_dir / "imports" / f"{kind}.json"
 
     def import_sources(self) -> list[Path]:
-        """The folders imported from that lie inside the project: no LLM stage reads them (their content is in the
-        project's own folders now; the originals would leak the RTL into the testbench and back)."""
+        """The folders imported from that lie inside the project, and the project such a folder belongs to: no LLM stage reads them (their
+        content is in the project's own folders now; the originals would leak the RTL into the testbench and back). Not a folder that holds
+        the imported files themselves (the project's own `src/tb`, imported in place): its steps write there."""
         from q3tui.core.importer import KINDS
 
         root = self.project.root.resolve()
         out = []
         for kind in KINDS:
-            src = (self.import_record(kind) or {}).get("source")
-            if src and Path(src).resolve().is_relative_to(root) and Path(src).resolve() != root and Path(src).is_dir():
-                out.append(Path(src))
+            rec = self.import_record(kind) or {}
+            mine = [(root / f).resolve() for f in rec.get("files", {})]
+            for src in (rec.get("source"), rec.get("project")):
+                p = Path(src).resolve() if src else root
+                if p != root and p.is_relative_to(root) and p.is_dir() and not any(f.is_relative_to(p) for f in mine):
+                    out.append(Path(src))
         return list(dict.fromkeys(out))
 
-    def import_path(self, path: Path, kinds: set[str] | None = None) -> dict:
+    def import_path(self, path: Path, kinds: set[str] | None = None, options: dict | None = None) -> dict:
         """Import a folder (or one file): spec documents into spec/, RTL / testbench and tests / SVA into the step of the
-        flow that takes them (`StepDef.import_dir`). Sorted by code (core/importer.py). Returns {kind: [targets],
-        skipped: [files not imported], not_taken: {kind: [files no step of this flow takes]}}."""
+        flow that takes them (`StepDef.import_dir`). Sorted by code (core/importer.py). `options`: what goes with the files of one kind
+        (tb: `plan`, `req_map`), for the step that takes them (`StepDef.take_import`). Returns {kind: [targets],
+        skipped: [files not imported], not_taken: {kind: [files no step of this flow takes]}, why_not: {kind: the step's reason},
+        notes: {kind: what came along, in lines}}."""
         from q3tui.core import importer
         from q3tui.core.project import write_json
 
         plan = importer.scan(path)
-        report: dict = {"source": str(plan.root), "skipped": [plan.rel(f) for f in plan.skipped], "not_taken": {}}
-        for kind in importer.KINDS:
+        report: dict = {"source": str(plan.root), "skipped": [plan.rel(f) for f in plan.skipped], "not_taken": {}, "why_not": {}, "notes": {}}
+        taken: list[tuple[str, StepDef | None, ImportTake]] = []
+        for kind in importer.KINDS:  # (what each step takes, before anything is copied: an import that cannot be done changes nothing)
             files = plan.files[kind] if kinds is None or kind in kinds else []
             if not files:
                 continue
-            step = next((s for s in self.steps if s.import_dir(self, kind) is not None), None)
-            if step is None and kind == "spec":  # no step ports documents: they are the spec, as they are
-                targets = self.import_spec(files, importer.flat_names(files, plan.root))
+            try:
+                step = next((s for s in self.steps if s.import_dir(self, kind) is not None), None)
+                if step is None and kind == "spec":  # no step ports documents: they are the spec, as they are
+                    taken.append((kind, None, ImportTake(files)))
+                    continue
+                take = step.take_import(self, kind, files, options or {}) if step else ImportTake([], refused=next(
+                    (why for s in self.steps if (why := s.refuse_import(self, kind))), ""))
+            except ValueError as exc:
+                raise EngineError(str(exc)) from exc
+            if not take.files:
+                report["not_taken"][kind] = [plan.rel(f) for f in files]
+                if take.refused:
+                    report["why_not"][kind] = take.refused
+                continue
+            report["skipped"] += [plan.rel(f) for f in files if f not in take.files]
+            taken.append((kind, step, take))
+        for kind, step, take in taken:
+            if step is None:
+                targets = self.import_spec(take.files, importer.flat_names(take.files, plan.root))
                 report["spec"] = [self.project.rel(t) for t in targets]
                 self._write_import_record(kind, plan, targets)
                 continue
-            if step is None:
-                report["not_taken"][kind] = [plan.rel(f) for f in files]
-                continue
             dest = step.import_dir(self, kind)
             old = self.import_record(kind) or {}
-            targets = self._copy_import(kind, files, plan.root, dest, old)
-            record = self._write_import_record(kind, plan, targets)
+            targets = self._copy_import(kind, take.files, plan.root, dest, old, take.base)
+            record = self._write_import_record(kind, plan, targets, take.record)
             if kind == "rtl":
                 record["design"] = importer.design_facts(targets)
                 write_json(self.import_record_path(kind), record)
             step.on_import(self, kind, targets)
             report[kind] = [self.project.rel(t) for t in targets]
+            report["notes"][kind] = take.notes
         self.save()
         return report
 
-    def _copy_import(self, kind: str, files: list[Path], root: Path, dest: Path, old: dict) -> list[Path]:
+    def _copy_import(self, kind: str, files: list[Path], root: Path, dest: Path, old: dict, base: Path | None = None) -> list[Path]:
         from q3tui.core import importer
 
         if kind in ("rtl", "spec"):  # one flat folder: module files / documents by name
             names = importer.flat_names(files, root)
             targets = [dest / names[f] for f in files]
-        else:  # a folder of references: the files' own structure below their common folder
-            import os
-
-            base = Path(os.path.commonpath([str(f.parent) for f in files]))
+        else:  # a folder of its own: the files' own structure below `base`, else below their common folder
+            base = base or Path(os.path.commonpath([str(f.parent) for f in files]))
             targets = [dest / f.relative_to(base) for f in files]
-        # the previous import of this kind that this one does not bring again goes (backed up)
-        stale = [self.project.root / r for r in old.get("files", {}) if (self.project.root / r) not in targets]
+        # the previous import of this kind that this one does not bring again goes (backed up); not files of this project's own, imported in place (`own`)
+        stale = [] if old.get("own") else [self.project.root / r for r in old.get("files", {}) if (self.project.root / r) not in targets]
         self.project.backup([*stale, *targets])
         for f in stale:
             f.unlink(missing_ok=True)
         for f, t in zip(files, targets):
             if f.resolve() != t.resolve():
                 t.parent.mkdir(parents=True, exist_ok=True)
+                t.unlink(missing_ok=True)
                 shutil.copy2(f, t)
+                t.chmod(t.stat().st_mode | 0o200)  # (the steps write there, also when the files are read-only where they come from)
         return targets
 
-    def _write_import_record(self, kind: str, plan, targets: list[Path]) -> dict:
+    def _write_import_record(self, kind: str, plan, targets: list[Path], more: dict | None = None) -> dict:
         from q3tui.core.project import write_json
 
         record = {"source": str(plan.root), "files": {self.project.rel(t): sha256_file(t) for t in targets},
-                  "at": datetime.now().isoformat(timespec="seconds")}
+                  "at": datetime.now().isoformat(timespec="seconds"), **(more or {})}
         path = self.import_record_path(kind)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_json(path, record)

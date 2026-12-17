@@ -560,14 +560,18 @@ def approve(c: Ctx, step: str, force: bool) -> None:
 @click.argument("path", type=click.Path(exists=True, path_type=Path))
 @click.option("--kind", type=click.Choice(["all", "spec", "rtl", "tb", "sva"]), default="all", show_default=True,
               help="Import only this kind.")
+@click.option("--plan", type=ExistingFile, help="With a testbench: the test plan it was made from (default: schemas/test_plan.json of the project it lies in).")
+@click.option("--req-map", type=ExistingFile, help="With a testbench: a JSON file {\"its REQ id\": \"this project's REQ id\"} for requirements numbered or worded differently.")
 @pass_ctx
-def import_cmd(c: Ctx, path: Path, kind: str) -> None:
-    """Import your own files: a folder (a whole reference project) or a file. Code sorts them into spec documents,
-    RTL (checked against the flow's RTL rules and updated where it does not follow them), testbench / tests and SVA
-    (ported by the tb / sva steps into the flow's format). Nothing runs: `q3tui run` next."""
+def import_cmd(c: Ctx, path: Path, kind: str, plan: Path | None, req_map: Path | None) -> None:
+    """Import your own files: a folder (a whole reference project) or a file. Code sorts them into spec documents, RTL (checked against the
+    flow's RTL rules and updated where it does not follow them), testbench / tests and SVA. With `--flow dv`, a plain testbench made by Q3TUI in
+    another project is adopted with its test plan: the test cases that still apply are kept, only what changed or is not covered is planned and
+    written. Nothing runs: `q3tui run` next."""
     from q3tui.core.ops import Ops
 
-    console.print(escape(Ops(_owner(c.engine(), "an import")).import_files(kind, str(path.resolve()))))
+    console.print(escape(Ops(_owner(c.engine(), "an import")).import_files(kind, str(path.resolve()), plan=str(plan.resolve()) if plan else None,
+                                                                          req_map=str(req_map.resolve()) if req_map else None)))
 
 
 @main.command()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection, Iterable
 
 from pydantic import BaseModel, Field
 
@@ -31,6 +32,14 @@ class TbPlan(BaseModel):
         "Questions found while planning (usually none): spec_gap / req_gap (the requirement is wrong or unclear), design_choice"))
 
 
+class TbPlanUpdate(TbPlan):
+    """The answer when there is a plan to go on from."""
+
+    changed: list[str] = Field(description=(
+        "The ids of the test cases of the plan there is that you changed or dropped on purpose (for a changed requirement, an answer, a change request); [] when "
+        "there is none. Any other one keeps the entry it had, whatever you return for it"))
+
+
 class TbQuestion(Question):
     tc_ids: list[str] = Field(default_factory=list, description=(
         'The test cases (TC ids) whose files must be written again once this is answered: those it applies to, of yours or others; empty: all of '
@@ -47,26 +56,97 @@ def tc_number(tc_id: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def normalize(cases: list[TbCase], known_reqs: set[str], previous: list[dict] | None = None) -> tuple[list[TbCase], list[str]]:
-    """Ids unique and numbered (new ones continue after the highest), names made file-safe, unknown REQ ids dropped.
-    Returns (cases, warnings)."""
+def clean_name(name: str) -> str:
+    """A test case name as its file and its task have it."""
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "test"
+
+
+def normalize(cases: list[TbCase], known_reqs: set[str], previous: list[dict] | None = None, never: Iterable[str] = ()) -> tuple[list[TbCase], list[str]]:
+    """Ids unique and numbered (new ones continue after the highest), names made file-safe, unknown REQ ids dropped. A test case of `previous` is known by
+    its name, also when the planner numbered the plan anew; one of another name is the test case of its id when they share a requirement (it was renamed),
+    else a new one. `never`: ids that are another test case's (one left out of the plan) and are not given again. Returns (the cases in the order they came,
+    warnings)."""
     warnings: list[str] = []
-    prev_by_name = {p["name"]: p["tc_id"] for p in previous or []}
-    used: set[str] = set()
-    top = max([tc_number(c.tc_id) for c in cases] + [tc_number(p["tc_id"]) for p in previous or []] + [0])
+    before = {p["tc_id"]: p for p in previous or []}
+    by_name = {p["name"]: p["tc_id"] for p in previous or []}
+    names = [clean_name(c.name) for c in cases]
+    used: set[str] = set(never)
+    top = max([tc_number(t) for t in (*(c.tc_id for c in cases), *before, *used)] + [0])
+    ids = [""] * len(cases)
+
+    def give(k: int, tid: str | None) -> None:
+        if tid and not ids[k] and tid not in used:
+            ids[k] = tid
+            used.add(tid)
+
+    for k, c in enumerate(cases):
+        if c.tc_id in before and before[c.tc_id]["name"] == names[k]:
+            give(k, c.tc_id)
+    for k in range(len(cases)):
+        give(k, by_name.get(names[k]))
+    for k, c in enumerate(cases):
+        if re.fullmatch(r"TC-\d+", c.tc_id or "") and (c.tc_id not in before or set(before[c.tc_id]["req_ids"]) & set(c.req_ids)):
+            give(k, c.tc_id)
     out = []
-    for c in cases:
-        name = re.sub(r"[^a-z0-9]+", "_", c.name.lower()).strip("_") or "test"
-        tid = c.tc_id if re.fullmatch(r"TC-\d+", c.tc_id or "") else prev_by_name.get(name, "")
-        if not tid or tid in used:
+    for k, c in enumerate(cases):
+        if not ids[k]:
             top += 1
-            tid = f"TC-{top:03d}"
-        used.add(tid)
+            ids[k] = f"TC-{top:03d}"
         ok = [r for r in c.req_ids if r in known_reqs]
         if len(ok) != len(c.req_ids):
-            warnings.append(f"{tid}: unknown requirement id(s) dropped: {', '.join(sorted(set(c.req_ids) - set(ok)))}")
-        out.append(c.model_copy(update={"tc_id": tid, "name": name, "req_ids": ok}))
+            warnings.append(f"{ids[k]}: unknown requirement id(s) dropped: {', '.join(sorted(set(c.req_ids) - set(ok)))}")
+        out.append(c.model_copy(update={"tc_id": ids[k], "name": names[k], "req_ids": ok}))
     return out, warnings
+
+
+def named_by(changed: list[str], returned: dict[str, str], previous: list[dict]) -> tuple[set[str], list[str]]:
+    """The test cases of the plan there is that the planner's `changed` means: by id, however it spells it, or by name. `returned`: the ids in the plan it
+    returned → the ones here (it may have numbered the plan anew). Returns (their ids, what it names that is no test case)."""
+    ids, names = {tc_number(p["tc_id"]): p["tc_id"] for p in previous}, {p["name"]: p["tc_id"] for p in previous}
+    here = {tc_number(t): tid for t, tid in returned.items() if t}
+    found, none = set(), []
+    for x in changed:
+        m = re.search(r"tc[-_ ]?0*(\d+)", x, re.I)
+        means = {ids.get(int(m[1])), here.get(int(m[1]))} if m else {names.get(clean_name(x))}
+        if not any(means):
+            none.append(x)
+        found |= means & set(ids.values())
+    return found, none
+
+
+def keep_entries(cases: list[dict], previous: list[dict], changed: set[str], named: Collection[str] | None = None) -> tuple[list[dict], dict[str, str]]:
+    """The planner returns the whole plan for every update and words entries anew that nothing asked to change, which would write their test cases again.
+    An entry with a requirement in `changed` (another text, gone, new), before or now, is the planner's. Of the others, `named` are the ones the planner says it
+    changed or dropped; the rest stays as it was. None: it did not say, and an entry with the name, the requirements and the condition it had stays.
+    Returns (the test cases, in the order they had, new ones last; {id: what else it said than another wording} of those that stay although the planner returned
+    something else)."""
+    before = {p["tc_id"]: p for p in previous}
+
+    def differs(p: dict, c: dict | None) -> str:
+        if c is None:
+            return "left out"
+        return ", ".join(what for what, a, b in (
+            ("another name", p["name"], c["name"]), ("other requirements", sorted(p["req_ids"]), sorted(c["req_ids"])),
+            ("another condition", (p["conditional_param"], p["conditional_value"]), (c["conditional_param"], c["conditional_value"]))) if a != b)
+
+    def stays(p: dict, c: dict | None) -> bool:
+        if changed & {*p["req_ids"], *(c["req_ids"] if c else [])}:
+            return False
+        return not differs(p, c) if named is None else p["tc_id"] not in named
+
+    out, other = [], {}
+    for c in cases:
+        p = before.get(c["tc_id"])
+        if p is not None and stays(p, c):
+            if differs(p, c) or p["description"] != c["description"]:
+                other[p["tc_id"]] = differs(p, c)
+            c = p
+        out.append(c)
+    if left := [p for t, p in before.items() if t not in {c["tc_id"] for c in cases} and stays(p, None)]:
+        other.update({p["tc_id"]: differs(p, None) for p in left})
+        out += left
+    order = {t: i for i, t in enumerate(before)}
+    return sorted(out, key=lambda c: order.get(c["tc_id"], len(order))), other
 
 
 def applies(c: TbCase | dict, params: dict[str, str]) -> bool:

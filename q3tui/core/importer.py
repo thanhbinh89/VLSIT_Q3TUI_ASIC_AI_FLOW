@@ -76,6 +76,12 @@ def classify(f: Path, root: Path) -> str | None:
     return None
 
 
+def plain_testbench(folder: Path) -> bool:
+    """The folder of a plain testbench of the dv flow: its tb_top.sv and the test includes the flow writes next to it. All its HDL files are the
+    testbench's, whatever they contain (a helper file of tasks, a tb_top with assertions)."""
+    return (folder / "tb_top.sv").is_file() and (folder / "tb_tests.svh").is_file()
+
+
 def scan(path: Path) -> ImportPlan:
     """Sort a folder (or classify one file) into kinds."""
     path = path.resolve()
@@ -85,10 +91,11 @@ def scan(path: Path) -> ImportPlan:
         (plan.files[kind] if kind else plan.skipped).append(path)
         return plan
     plan = ImportPlan(path)
+    benches = [f.parent for f in path.rglob("tb_tests.svh") if plain_testbench(f.parent)]
     for f in sorted(path.rglob("*")):
         if not f.is_file() or any(p in _SKIP_DIRS or p.startswith(".") for p in f.relative_to(path).parts):
             continue
-        kind = classify(f, path)
+        kind = "tb" if f.suffix.lower() in HDL_EXTS and any(f.is_relative_to(b) for b in benches) else classify(f, path)
         (plan.files[kind] if kind else plan.skipped).append(f)
     return plan
 
