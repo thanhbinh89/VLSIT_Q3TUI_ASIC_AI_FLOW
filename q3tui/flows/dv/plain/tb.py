@@ -64,6 +64,7 @@ class _Run:
     answer_sets: list[dict[str, str]] = field(default_factory=list)  # the answers as they were at each earlier time (inputs.answer_history)
     wrote: set[str] = field(default_factory=set)
     top_changed: set[str] | None = None  # (tb_top was written: the names of its interface that changed; None: anything may have)
+    defines: dict[str, str] = field(default_factory=dict)  # the compile's defines (the option `defines`)
     imported: dict = field(default_factory=dict)  # the import record of the testbench ({}: it was not imported)
     view: tb_imp.View | None = None  # the test plan imported with it, in this project's REQ ids
     adopted: list[str] = field(default_factory=list)  # the imported files this run took as they are ("top", TC ids)
@@ -186,13 +187,17 @@ class PlainTb(VlsitStep):
         except ToolUnavailable as exc:
             raise StepFailed(str(exc)) from exc
         params = {k: str((v or {}).get("value")) for k, v in (config.get("parameters") or {}).items()}
+        try:
+            defines = tb_gen.compile_defines(self.options.get("defines"), params)
+        except ValueError as exc:
+            raise StepFailed(str(exc)) from exc
         reqs = {r["req_id"]: r.get("text", "") for r in spec.get("requirements", []) if r.get("req_id")}
         meta = engine.state.step_meta.setdefault(self.name, {})
         q_json, answers_path, q_md = self._q_paths(engine)
         by_unit, general = split_feedback(ctx.feedback, self.name)
         run = _Run(ctx, lay, tools, spec, params, reqs, [project.rel(p) for p in project.spec_documents()],
                    (spec.get("metadata") or {}).get("top_module"), load_answers(answers_path), settled_block(engine.settled_questions(self.name)),
-                   general, by_unit, meta)
+                   general, by_unit, meta, defines=defines)
         run.imported = engine.import_record("tb") or {}
         if (imp := tb_imp.plan_of(run.imported)) is not None:
             run.view = tb_imp.view(imp, reqs)
@@ -296,7 +301,7 @@ class PlainTb(VlsitStep):
         built = self._top_built(run, now, before)
         imported = self._unseen_import(run, path, built is not None)
         if imported:
-            built = tb_imp.made_from(tb_imp.plan_of(run.imported) or {}, now)
+            built = tb_imp.made_from(tb_imp.plan_of(run.imported) or {}, now, tb_gen.defined_params(self.options.get("defines")))
         changes = tb_in.top_changes(built, now) if built is not None else []
         requests = run.by_unit.get("top", [])
         problems = "\n".join(f"- {p}" for p in tb_gen.top_problems(before)) if before else ""
@@ -447,7 +452,8 @@ class PlainTb(VlsitStep):
             moved = [f"{r} → {o or 'dropped'}" for r, o in run.view.ids.items() if o != r]
             ctx.emit("log", message=f"the first line of {len(files)} of them names this project's requirement ids now ({tb_imp.few(moved)}); ids in their "
                                     "comments and messages stay as they were")
-        there = tb_imp.made_from(tb_imp.plan_of(run.imported) or {}, {"top": None, "params": run.params, "answers": {}, "sections": {}})["params"]
+        there = tb_imp.made_from(tb_imp.plan_of(run.imported) or {}, {"top": None, "params": run.params, "answers": {}, "sections": {}},
+                                 tb_gen.defined_params(self.options.get("defines")))["params"]
         other = [f"{k} = {run.params.get(k)} (was {there.get(k)})" for k in sorted(set(there) | set(run.params)) if there.get(k) != run.params.get(k)]
         if other:
             ctx.emit("warning", message=f"another configuration than the imported testbench was made for: {tb_imp.few(other)} — its test cases are kept: they must "
@@ -544,7 +550,7 @@ class PlainTb(VlsitStep):
     # -- compile check --------------------------------------------------------------------------------------------
 
     def _compile(self, run: _Run, selected: list[dict]):
-        return compile_simv(run.tools, run.ctx.project, run.lay, selected)
+        return compile_simv(run.tools, run.ctx.project, run.lay, selected, run.defines)
 
     async def _compile_loop(self, run: _Run, selected: list[dict]) -> dict:
         import anyio
@@ -554,7 +560,7 @@ class PlainTb(VlsitStep):
         ctx, project, lay = run.ctx, run.ctx.project, run.lay
         if not tb_gen.rtl_files(project.root, lay.rtl):
             ctx.emit("warning", message="no RTL yet (src/rtl): the testbench compile check is skipped")
-            tb_gen.filelists(project.root, lay.tb, lay.rtl, lay.sim / "tb", selected)
+            tb_gen.filelists(project.root, lay.tb, lay.rtl, lay.sim / "tb", selected, run.defines)
             self._run_script(run, selected)
             return {"tool": binary_of(run.tools.roles["sim"]), "status": "skipped", "error_count": 0, "errors": [], "by_file": {},
                     "note": "no RTL to compile against"}
@@ -640,7 +646,8 @@ class PlainTb(VlsitStep):
             md.update({k: v for k, v in (old.get("metadata") or {}).items() if k.startswith("gate_4")})  # unchanged: the approval stays
         data = {"metadata": md, "test_cases": tcs,
                 "coverage": cov,
-                "compile_check": {"tool": compile_info["tool"], "status": compile_info["status"], "error_count": compile_info["error_count"]},
+                "compile_check": {"tool": compile_info["tool"], "status": compile_info["status"], "error_count": compile_info["error_count"],
+                                  **({"defines": run.defines} if run.defines else {})},
                 "result_format": tb_gen.RESULT_FORMAT, "filelist": project.rel(run.lay.tb / "filelist.f"),
                 **({"dut_references": self._dut_references(run)} if run.imported else {})}
         artifacts.write(project, "selected_testplan.json", data)
@@ -721,13 +728,13 @@ class PlainTb(VlsitStep):
         ctx.emit("questions", count=len(open_q), blocking=sum(q.blocking for q in open_q))
 
 
-def compile_simv(tools, project, lay, selected: list[dict]):
+def compile_simv(tools, project, lay, selected: list[dict], defines: dict[str, str] | None = None):
     """Compile the testbench with the RTL (the tool role `sim`) into build/sim/tb; when it compiled, the sources it was built from are stamped
     (`tb_gen.write_stamp`): `simulate` compiles again when they changed since (an RTL changed by a flow, or by hand)."""
     from q3tui.eda.tools import check_broken, run_role
 
     work = lay.sim / "tb"
-    fl, absf, files = tb_gen.filelists(project.root, lay.tb, lay.rtl, work, selected)
+    fl, absf, files = tb_gen.filelists(project.root, lay.tb, lay.rtl, work, selected, defines)
     res = run_role(tools, "sim", work, {"filelist": absf, "top": "tb_top", "files": [str(f) for f in files],
                                         "incdirs": [f"+incdir+{lay.tb.resolve()}"], "workdir": work, "project": project.root},
                    log_name="compile.log")

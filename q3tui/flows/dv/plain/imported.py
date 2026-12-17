@@ -279,11 +279,11 @@ def with_first_line(text: str, ids: dict[str, str | None]) -> str:
     return f"{line[:m.start(2)]}{said[:found[0].start()]}{new}{nl}{rest}"
 
 
-def made_from(plan: dict, now: dict) -> dict:
+def made_from(plan: dict, now: dict, fixed: set[str]) -> dict:
     """What the imported tb_top.sv was built from in the project it was made in, as `inputs.top_inputs` records it, as far as it came along; what did
-    not is taken as it is here."""
+    not is taken as it is here. `fixed`: parameters that reach the testbench another way (a compile define): no reason to change it."""
     sections = plan.get("sections")
-    params = now["params"] if plan.get("params") is None else plan["params"]
+    params = now["params"] if plan.get("params") is None else {**plan["params"], **{k: now["params"][k] for k in fixed if k in now["params"]}}
     if sections is None:
         sections = now["sections"]
     else:  # (one document each: its file name does not matter)

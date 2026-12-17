@@ -168,7 +168,8 @@ project made of it; `--regenerate testplan` plans from scratch and leaves the im
   messages stay as they were;
 - `tb_top.sv` is kept when it meets the framework contract and nothing it is built from differs; a spec section, a parameter or the DUT top that does is a small session on the file
   (`tb_top_change`); one that breaks the contract is written;
-- another configuration (a parameter with another value) is no reason to write the test cases again: `tb` warns, and `tb_top.sv` gets its small session;
+- another configuration (a parameter with another value) is no reason to write the test cases again: `tb` warns, and `tb_top.sv` gets its small session, unless the parameter reaches the
+  testbench by a compile define (below);
 - the compile check runs as ever: an error in an adopted file is a small fix session on it.
 
 From then on the files are the project's own: scoped change requests, decision rounds and changed declarations of `tb_top.sv` go where they always go.
@@ -178,6 +179,16 @@ import and was written or changed here) or `new`.
 **Independence** holds: no stage gets the RTL, adopting is code, and an imported project that lies inside this one is denied to every stage (the folder imported from and the
 project it belongs to). A testbench written elsewhere may look into the DUT past its ports (`u_dut.<instance>.<signal>`): code reports each place (`dut_references` in
 `selected_testplan.json`, a warning, the test report).
+
+**Compile defines.** A testbench may take its configuration from a compile define. The `tb` option `defines` gives them, with `${PARAM}` for a value of `final_config.json`; they go into the compile's
+file lists as `+define+NAME=value` (`tb`, and `simulate` when it compiles), are recorded with the compile result, and a changed one compiles again without writing anything:
+
+```yaml
+pipeline:
+  step_options:
+    tb:
+      defines: {TB_DATA_W: "${PARA_DATA_W}", TB_FAST: null}   # null: defined without a value
+```
 
 The project's own testbench is imported the same way (`q3tui --flow dv import src/tb --kind tb`): in a checkout without `.q3tui/`, whose records say what each file was built from, this
 takes the committed testbench as it is instead of writing it again. Test programs (`src/sw/`) are not part of the import: `prepare` makes them.
@@ -280,6 +291,7 @@ in the last phase of `tb`; a spec / RTL difference is reported as a conformance 
 - `pipeline.step_options.tb.uvm_vip` (the nested group, for what the dialog does not have): `vip` (path, kind, revision, env, config), `standards`, `integration`
   (`rtl_dir`, `top`, `incdirs`, `defines`, `simulator`, `smoke_test`, `param_map`, `port_map`), `semantic.scope` (`smoke` | `all`). The flat options are laid over the
   group (a value set in the dialog wins).
+- `pipeline.step_options.tb.defines` (plain kind): the testbench's compile defines (see "Importing a testbench").
 - `tb:` section of `q3tui.yaml`: `max_fix_attempts` (3), `max_turns` (30), `parallel` (4); the TB tab of the settings dialog. `top_sections` (a list of
   regular expressions on the spec headings tb_top is built from; unset: the built-in list, see "What makes a file stale"). `project.tb_dir` (default `src/tb`).
 - **The simv is the RTL as it is now** (plain). The RTL is an input of `tb` (its writers never see it — `deny_dirs` — and skip their LLM stages by their own hashes, which

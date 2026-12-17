@@ -557,7 +557,8 @@ q3tui --flow dv run
 The test plan of `x` is the starting plan: what your spec changes or adds is planned, the rest stays, and you see at the `testplan` gate which test case is
 `imported-kept`, `imported-changed` or `new`. Test-case files and `tb_top.sv` that pass the checks and were made for the same requirements are kept without an LLM; the others are
 written again, the log says why. `--plan FILE` gives the plan when it lies elsewhere. Requirement ids belong to a project: the import compares the texts and says which ids are other
-requirements here; `--req-map FILE` (`{"REQ-016": "REQ-021", …}`) says which is which when the wording differs. In the TUI: `/import ../x/src/tb tb [--plan FILE] [--req-map FILE]`. Details:
+requirements here; `--req-map FILE` (`{"REQ-016": "REQ-021", …}`) says which is which when the wording differs. A testbench that takes its configuration by a compile
+define gets it from the `tb` option `defines` (`{TB_DATA_W: "${PARA_DATA_W}"}`). In the TUI: `/import ../x/src/tb tb [--plan FILE] [--req-map FILE]`. Details:
 [dv-flow.md](spec/dv-flow.md) "Importing a testbench".
 
 ## 13. Command-line reference

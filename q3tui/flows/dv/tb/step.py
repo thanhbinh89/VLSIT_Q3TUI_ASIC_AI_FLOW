@@ -27,6 +27,7 @@ class TbStep(VlsitStep):
     name = "tb"
     title = "Testbench"
     deps = ("testplan",)
+    hashed_options = ("defines",)  # (the plain testbench's compile defines: a changed one compiles again)
     tool_roles = ("sim", "sim_uvm")  # sim: the plain testbench's compile; sim_uvm: the UVM one's (against the interface shell and with the RTL; without it the compile is NOT_RUN)
 
     def question_id_is_its_subject(self, qid: str) -> bool:

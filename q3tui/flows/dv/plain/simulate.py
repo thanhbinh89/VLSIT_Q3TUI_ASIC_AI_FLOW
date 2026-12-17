@@ -228,7 +228,7 @@ async def _fresh_simv(ctx, tools, lay, cases: list[dict]) -> None:
         return
     ctx.emit("log", message="simulate: the simv " + ("was compiled from other sources than the RTL and testbench now" if built else "has no record of what it was compiled from")
                             + ": compiling it again")
-    res = await anyio.to_thread.run_sync(lambda: compile_simv(tools, project, lay, cases))
+    res = await anyio.to_thread.run_sync(lambda: compile_simv(tools, project, lay, cases, tb_gen.step_defines(ctx.engine)))
     if not res.ok or res.errors:
         errs = "; ".join(f"{d.file}:{d.line}: {d.message}" if d.file else d.message for d in res.errors[:5])
         raise StepFailed(f"the testbench no longer compiles with the RTL as it is now ({errs or res.summary}; {project.rel(Path(res.log_path)) if res.log_path else ''}): "

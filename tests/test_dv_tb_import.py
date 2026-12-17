@@ -662,6 +662,58 @@ def test_the_project_s_own_testbench_is_adopted_again_in_a_checkout_without_its_
     assert stages(llm) == [] and "TC-001, TC-002: imported — checked and kept" in log
 
 
+# -- compile defines (R8) ------------------------------------------------------------------------------------------------------------------
+
+
+def with_defines(eng: Engine, defines: dict) -> Engine:
+    eng.project.save_config_values({"pipeline": {"step_options": {"tb": {"defines": defines}}}})
+    return again(eng)
+
+
+def test_the_defines_reach_the_compile_and_a_change_compiles_again_without_an_llm(target, source, llm):
+    """T10."""
+    imported(target, source)
+    eng = with_defines(target, {"TB_W": "${PR_W}", "FAST": None, "MODE": 3})
+    run_dv(eng)
+    want = ["+define+TB_W=8", "+define+FAST", "+define+MODE=3"]
+    for f in (tb_dir(eng) / "filelist.f", eng.project.root / "build" / "sim" / "tb" / "filelist_tb_abs.f"):
+        lines = f.read_text().splitlines()
+        assert [x for x in lines if x.startswith("+define+")] == want
+        assert lines.index(want[-1]) < min(i for i, x in enumerate(lines) if x.endswith(".sv"))  # (before the sources they apply to)
+    info = read_json(eng.project.root / "schemas" / "selected_testplan.json")["compile_check"]
+    assert info["defines"] == {"TB_W": "8", "FAST": "", "MODE": "3"} and stages(llm) == []
+    eng = with_defines(eng, {"MODE": 4})
+    assert eng.evaluate(eng.by_name["tb"]).status == "stale"
+    run_dv(eng)
+    assert "+define+MODE=4" in (tb_dir(eng) / "filelist.f").read_text() and stages(llm) == []
+    # `simulate` compiles with them too when it has to compile
+    (eng.project.root / "src" / "rtl" / "leaf_a.sv").open("a").write("// changed\n")
+    (tb_dir(eng) / "filelist.f").write_text("")
+    run_step(again(eng), "simulate")
+    assert "+define+MODE=4" in (tb_dir(eng) / "filelist.f").read_text()
+
+
+@pytest.mark.parametrize("defines,why", [({"TB_W": "${PR_NOPE}"}, "PR_NOPE"), ({"2W": 1}, "2W"), ({"A": "1 2"}, "A"), (["A"], "defines")])
+def test_a_define_that_cannot_be_is_said(target, source, defines, why):
+    from q3tui.pipeline.base import StepFailed
+
+    imported(target, source)
+    eng = with_defines(target, defines)
+    with pytest.raises(StepFailed, match="defines") as exc:
+        run_tb(eng)
+    assert why in str(exc.value)
+
+
+def test_a_parameter_the_testbench_takes_by_a_define_is_no_reason_to_change_tb_top(target, source, llm):
+    from tests.test_dv_plain import config_json
+
+    artifacts.write(target.project, "final_config.json", config_json(PR_W=16), check=False)
+    imported(target, source)
+    log = run_dv(with_defines(target, {"TB_W": "${PR_W}"}))
+    assert stages(llm) == [] and "+define+TB_W=16" in (tb_dir(target) / "filelist.f").read_text()
+    assert not any("another configuration" in x for x in log)
+
+
 # -- the black box (R6) -----------------------------------------------------------------------------------------------------------------------
 
 DUT = TB_TOP.replace("  initial begin", "  top #(.PR_W(8)) u_dut (.i_clk_core(clk), .i_a(bus.a), .o_y(y));\n  initial begin")
