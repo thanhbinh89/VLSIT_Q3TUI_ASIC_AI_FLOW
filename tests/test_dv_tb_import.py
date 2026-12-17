@@ -833,6 +833,24 @@ def test_a_stage_that_fails_after_an_import_leaves_the_plan_to_be_taken_by_the_n
     assert origins(target) == {"TC-001": "imported-kept", "TC-002": "imported-kept", "TC-003": "new"}
 
 
+# -- a planner that words everything anew (seen with real models: one changed requirement, every description reworded) ------------------------
+
+
+def test_test_cases_the_planner_only_words_anew_stay_as_they_were(target, source, llm):
+    set_reqs(target.project.root, {**REQS, "REQ-002": "b is registered, and cleared by the flush", "REQ-004": "c is registered"})
+    new = {"tc_id": "", "name": "c_reg", "description": "c", "req_ids": ["REQ-004"]}
+    llm.vlsit_tb_plans = [[{**PLAN[0], "description": "a, in other words"}, {**PLAN[1], "description": "b, and the flush"}],
+                          [{**PLAN[0], "description": "a, in other words again"}, {**PLAN[1], "description": "b and the flush, again"}, new]]
+    imported(target, source)
+    eng = again(target)
+    log = log_of(eng, "testplan")
+    run_tb(eng)
+    assert stages(llm)[:2] == ["tb_plan", "tb_plan"] and written(llm) == [TC2, "tc_003_c_reg.sv"]
+    assert {c["tc_id"]: c["description"] for c in plan_file(eng)["test_cases"]} == {"TC-001": "a", "TC-002": "b, and the flush", "TC-003": "c"}
+    assert origins(eng) == {"TC-001": "imported-kept", "TC-002": "imported-changed", "TC-003": "new"}
+    assert any("TC-001" in x and "only worded anew" in x for x in log)
+
+
 def test_the_planner_is_told_that_the_test_cases_of_an_imported_plan_are_there(target, source, llm):
     """A new requirement goes to a new test case, not into one whose file is there and passed: both calls say it, an update of a plan made here does not."""
     set_reqs(target.project.root, {**REQS, "REQ-002": "b is registered, and cleared by the flush", "REQ-004": "c is registered"})
@@ -844,3 +862,35 @@ def test_the_planner_is_told_that_the_test_cases_of_an_imported_plan_are_there(t
     set_reqs(target.project.root, {**REQS, "REQ-002": "b is registered", "REQ-004": "c is registered"})
     run_step(again(target), "testplan")
     assert len(llm.calls) == 3 and note not in llm.calls[2].prompt
+
+
+def test_the_same_holds_for_a_plan_made_here(target, llm):
+    llm.vlsit_tb_plans = [[dict(c) for c in PLAN]]
+    run_dv(target)
+    llm.calls.clear()
+    set_reqs(target.project.root, {**REQS, "REQ-002": "b is registered twice"})
+    llm.vlsit_tb_plans = [[{**PLAN[0], "description": "a, in other words"}, {**PLAN[1], "description": "b, twice"}]]
+    run_dv(target)
+    assert written(llm) == [TC2] and plan_file(target)["test_cases"][0]["description"] == "a"
+    # what you ask the planner for is taken as it answers
+    llm.calls.clear()
+    eng = again(target)
+    eng.request_change("testplan", "say in TC-001 that the reset value is checked")
+    llm.vlsit_tb_plans = [[{**PLAN[0], "description": "a and its reset value"}, {**PLAN[1], "description": "b, twice"}]]
+    run_dv(eng)
+    assert written(llm) == [TC1] and plan_file(target)["test_cases"][0]["description"] == "a and its reset value"
+
+
+def test_which_entries_of_an_updated_plan_are_the_ones_before():
+    from q3tui.flows.dv.plain.plan import keep_entries
+
+    def case(**kw):
+        return {"tc_id": "TC-001", "name": "n", "description": "d", "req_ids": ["REQ-001", "REQ-002"], "conditional_param": None, "conditional_value": None, **kw}
+
+    was = [case()]
+    assert keep_entries([case(description="other", req_ids=["REQ-002", "REQ-001"])], was, set()) == (was, ["TC-001"])
+    for now in (case(description="other", name="m"), case(description="other", req_ids=["REQ-001"]), case(description="other", conditional_param="PR_X")):
+        assert keep_entries([now], was, set()) == ([now], [])
+    assert keep_entries([case(description="other")], was, {"REQ-002"}) == ([case(description="other")], [])
+    assert keep_entries([case(tc_id="TC-002", description="other")], was, set()) == ([case(tc_id="TC-002", description="other")], [])
+    assert keep_entries([case()], was, set()) == (was, [])  # (the same: nothing to say)

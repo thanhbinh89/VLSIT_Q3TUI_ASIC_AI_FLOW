@@ -96,6 +96,16 @@ class PlainPlan(VlsitStep):
             out.append("the user's answers changed (see below)")
         return out
 
+    @staticmethod
+    def _changed_requirements(old: dict, snapshot: dict, answers: dict) -> set[str] | None:
+        """The requirements with another text than the plan was made for, when that is all an update is for; None: an answer, a parameter or the top changed
+        too, and any test case may change for it."""
+        was = old.get("snapshot")
+        if not was or (old.get("answers") or {}) != answers or any(was.get(k) != snapshot[k] for k in ("params", "top")):
+            return None
+        a, b = was.get("reqs", {}), snapshot["reqs"]
+        return {r for r in set(a) & set(b) if tb_in.norm_text(a[r][2]) != tb_in.norm_text(b[r][2])}
+
     # -- run -------------------------------------------------------------------------------------------
 
     async def run(self, ctx: StepContext) -> None:
@@ -134,6 +144,7 @@ class PlainPlan(VlsitStep):
         excluded: list[dict] = list(old.get("excluded") or [])  # (requirements no simulation can check, each with its reason)
         asked: list[Question] = []
         warnings: list[str] = []
+        anew: list[str] = []  # (test cases the planner only worded anew)
         wrote = False
         if need:
             # (an imported plan is taken as it is unless a requirement one of its test cases checks has another text here)
@@ -142,7 +153,8 @@ class PlainPlan(VlsitStep):
                 ctx.emit("log", message="planning the test cases …" if not cases else "updating the test plan …")
                 plan = await self._plan(ctx, lay, spec, params, top, spec_files, answers, settled, general, cases or None, changes, [], bool(taken))
                 norm, warnings = tb_plan.normalize(plan.test_cases, set(reqs), cases)
-                cases = [c.model_dump() for c in norm]
+                moved = None if ctx.regenerate or general else self._changed_requirements(old, snapshot, answers)
+                cases, anew = ([c.model_dump() for c in norm], []) if moved is None else tb_plan.keep_entries([c.model_dump() for c in norm], cases, moved)
                 asked = list(plan.questions)
                 covered_now = {r for c in cases if tb_plan.applies(c, params) for r in c["req_ids"]}
                 excluded, w_ex = tb_plan.normalize_excluded(plan.excluded, set(reqs), covered_now)
@@ -153,11 +165,14 @@ class PlainPlan(VlsitStep):
                 plan = await self._plan(ctx, lay, spec, params, top, spec_files, answers, settled, general, cases, [], cov["uncovered_req_ids"], bool(taken))
                 norm, w2 = tb_plan.normalize(plan.test_cases, set(reqs), cases)
                 warnings += w2
-                cases = [c.model_dump() for c in norm]
+                cases, again = tb_plan.keep_entries([c.model_dump() for c in norm], cases, set())
+                anew += again
                 asked += plan.questions
                 more, w_ex = tb_plan.normalize_excluded(plan.excluded, set(reqs), {r for c in cases if tb_plan.applies(c, params) for r in c["req_ids"]})
                 warnings += w_ex
                 excluded = list({e["req_id"]: e for e in [*excluded, *more]}.values())
+            if anew:
+                ctx.emit("log", message=f"{tb_imp.ranges(sorted(set(anew)))}: only worded anew by the planner, kept as they were")
             meta["plan"] = {"hash": plan_hash, "snapshot": snapshot, "answers": dict(answers), "cases": cases, "excluded": excluded}
             wrote = True
         if taken:

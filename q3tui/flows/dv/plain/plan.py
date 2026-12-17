@@ -69,6 +69,26 @@ def normalize(cases: list[TbCase], known_reqs: set[str], previous: list[dict] | 
     return out, warnings
 
 
+def keep_entries(cases: list[dict], previous: list[dict], changed: set[str]) -> tuple[list[dict], list[str]]:
+    """The planner returns the whole plan for every update and words entries anew that nothing asked to change, which would write their test cases again.
+    An entry with the name, the requirements and the condition it had, none of its requirements in `changed`, stays the one before.
+    Returns (the test cases, the ids of those only worded anew)."""
+    before = {p["tc_id"]: p for p in previous}
+
+    def what(c: dict) -> tuple:
+        return c["name"], sorted(c["req_ids"]), c.get("conditional_param"), c.get("conditional_value")
+
+    out, anew = [], []
+    for c in cases:
+        p = before.get(c["tc_id"])
+        if p is not None and p != c and what(p) == what(c) and not changed & set(c["req_ids"]):
+            if p["description"] != c["description"]:
+                anew.append(c["tc_id"])
+            c = p
+        out.append(c)
+    return out, anew
+
+
 def applies(c: TbCase | dict, params: dict[str, str]) -> bool:
     """A conditional test case applies when its parameter has the value (any non-zero value when none is named)."""
     param = c["conditional_param"] if isinstance(c, dict) else c.conditional_param

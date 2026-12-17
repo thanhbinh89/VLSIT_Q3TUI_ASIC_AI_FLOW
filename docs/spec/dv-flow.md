@@ -76,7 +76,9 @@ change the expected behavior.
   simulated, or add a test case). Static / assumption requirements are not simulation coverage. A requirement no simulation of the DUT can check (a frequency goal, a lint or
   coding rule, an SDC / synthesis constraint, a document) is **left out by the planner with its reason** (`excluded` in `test_plan.json`, status `excluded` on the Requirements tab):
   it is not uncovered and nothing is asked about it: you review the list with the plan. The gate is human: you review the plan before any file is written; a change
-  request or an answer updates it, and `tb` rewrites only the test cases that changed (a scoped change for one stays `[tb:TC-002] …`).
+  request or an answer updates it, and `tb` rewrites only the test cases that changed (a scoped change for one stays `[tb:TC-002] …`). The planner answers every update with the whole
+  plan and words entries anew that nothing asked to change: when requirements with another text are all an update is for, and when it is asked for more test cases, an entry that
+  keeps its name, requirements and condition, none of them a changed requirement, stays the one before (`plan.keep_entries`, the log names them).
 - **`tb`**: code writes the result macros, the test includes and the runner; the LLM writes `tb_top.sv` and, in groups, the test case files (only its own files); code checks them
   (`task automatic <name>()`, a `` `TC_CHECK ``, the `// TC-001 | REQ-…` first line) and compiles with the tool role `sim` against `src/rtl` (a missing RTL skips the compile, and
   `simulate` then waits). An error inside the RTL is not fixed by the testbench: it is a question. `run.sh` and `filelist.f` are generated.
@@ -154,7 +156,7 @@ summary and the log of `testplan` say how the ids compare. Without the source pr
 
 **`testplan`** takes an imported plan once. Test cases keep their ids, names and descriptions, requirements left out of simulation stay left out when they exist here with the
 same text. The LLM is called for a requirement of a test case that has another text here (an update of the plan with the changes) and for requirements no test case covers (the usual
-"asking for more", new ids after the highest): for neither, no LLM. `schemas/test_plan.json` marks each test case for your review (`origin`): `imported-kept`,
+"asking for more", new ids after the highest): for neither, no LLM. What the planner only words anew stays as it was imported. `schemas/test_plan.json` marks each test case for your review (`origin`): `imported-kept`,
 `imported-changed` (`origin_note` says what) or `new`; the Tests tab shows it. A change request or an answer updates the plan as ever; the same plan imported again keeps what this
 project made of it; `--regenerate testplan` plans from scratch and leaves the imported plan aside.
 
