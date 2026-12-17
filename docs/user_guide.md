@@ -554,7 +554,8 @@ q3tui --flow dv import ../x/src/tb --kind tb                   # takes ../x/sche
 q3tui --flow dv run
 ```
 
-The test plan of `x` is the starting plan: what your spec changes or adds is planned, the rest stays, and you see at the `testplan` gate which test case is
+Bring `x` up to date first: a file its own project had not written for its latest plan is written again here. The test plan of `x` is the starting plan: what your
+spec changes or adds is planned, the rest stays, and you see at the `testplan` gate which test case is
 `imported-kept`, `imported-changed` or `new`. Test-case files and `tb_top.sv` that pass the checks and were made for the same requirements are kept without an LLM; the others are
 written again, the log says why. `--plan FILE` gives the plan when it lies elsewhere. Requirement ids belong to a project: the import compares the texts and says which ids are other
 requirements here; `--req-map FILE` (`{"REQ-016": "REQ-021", …}`) says which is which when the wording differs. A testbench that takes its configuration by a compile

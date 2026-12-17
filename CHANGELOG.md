@@ -42,19 +42,26 @@
   other input outside the project keeps its absolute path; `q3tui status` names it on a step that is out of date ("inputs hashed
   by absolute path: …"). docs/spec/pipeline.md "Changes propagate…" (8), rtl-flow.md "Child projects".
 - Importing a plain testbench (FR-DDR-01): `q3tui --flow dv import X/src/tb --kind tb` takes a testbench the dv flow made in another
-  project, with its test plan (`schemas/test_plan.json` of X, or `--plan FILE`). `testplan` starts from the plan, without the LLM when
+  project, with its test plan (`schemas/test_plan.json` of X, or `--plan FILE`). `testplan` goes on from the plan, without the LLM when
   every requirement is the same here and covered; `tb` keeps each test case and `tb_top.sv` that were made for the same inputs and pass its
   checks, and writes the others with the reason in the log. Requirements are compared by their texts, since `parse` numbers them per
-  project: the same text under another id is renumbered by code, another text is a change, `--req-map FILE` says which is which. Each test
-  case is marked imported-kept / imported-changed / written / new (test plan, Test cases tab, test report); references from the imported
-  testbench into the DUT are reported. The TUI (`/import`) and the assistant (`import_file`) take the same options. The project's own
-  `src/tb` can be imported in place (a checkout without `.q3tui/`). The UVM kind takes no testbench, and says so.
-  docs/spec/dv-flow.md "Importing a testbench".
-- Test plan updates (FR-DDR-01): when changed requirements are all an update of the plain test plan is for, or more test cases are asked
-  for, the entries the planner only words anew (same name, requirements and condition) stay as they were, so `tb` does not write their test
-  cases again. docs/spec/dv-flow.md "The plain kind".
+  project: the same text under another id is renumbered by code, another text is a change, `--req-map FILE` says which is which. What X
+  had not brought up to date itself is out of date here too, and the import says so. Importing again brings what changed in X and leaves
+  what was made here. Each test case is marked imported-kept / imported-changed / written / new (test plan, Test cases tab, test report);
+  references from the imported testbench into the DUT are reported. The TUI (`/import`) and the assistant (`import_file`) take the same
+  options. The project's own `src/tb` can be imported in place (a checkout without `.q3tui/`). The UVM kind takes no testbench, and says
+  so. docs/spec/dv-flow.md "Importing a testbench".
+- Test plan updates of the plain testbench (FR-DDR-01): the planner is shown what the plan leaves out of simulation and the conditions of
+  its test cases, and says which test cases it changed; every other entry stays as it was, under its id, and so does what is left out of
+  simulation. An answer, a change request or one changed requirement no longer has `tb` write test cases again that the planner only
+  worded anew. A dropped test case is in the log, a change request without effect is a warning. A change request for one test case
+  (`[testplan:TC-002] …`) reaches the planner. docs/spec/dv-flow.md "The plain kind".
+- Stopped runs of `tb` (FR-DDR-01): a file that a session was writing when the run stopped (an error, Ctrl-C, a kill) is looked at again by
+  the next run, and a test case that uses a declaration of `tb_top.sv` that had changed is still written. A test case that does not apply
+  to a configuration keeps its file. docs/spec/dv-flow.md "What makes a file stale".
 - Compile defines for the plain testbench (FR-DDR-01): the `tb` option `defines` (`{NAME: value or "${PARAM}"}`, values from
-  `final_config.json`) goes into the compile's file lists; a changed one compiles again without the LLM. docs/spec/dv-flow.md.
+  `final_config.json`) goes into the compile's file lists. Another value of a parameter that the testbench takes by one is compiled again
+  without the LLM. docs/spec/dv-flow.md.
 
 ## 0.1.0 — 2026-10 (Beta)
 

@@ -95,6 +95,9 @@ class TbStep(VlsitStep):
     def on_import(self, engine, kind: str, files: list[Path]) -> None:
         self._plain().on_import(engine, kind, files)
 
+    def extra_hash(self, engine) -> dict | None:
+        return plain.extra_hash(engine) if (plain := self._plain()) is not None else None
+
     def write_questions_file(self, engine) -> Path | None:
         """The questions Markdown as the testbench kind writes it when it runs (the plain one under its own title: FR-11 R7)."""
         if (plain := self._plain()) is not None:

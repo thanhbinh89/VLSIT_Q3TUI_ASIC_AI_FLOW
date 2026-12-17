@@ -1302,15 +1302,17 @@ class Engine:
         else:  # a folder of its own: the files' own structure below `base`, else below their common folder
             base = base or Path(os.path.commonpath([str(f.parent) for f in files]))
             targets = [dest / f.relative_to(base) for f in files]
-        # the previous import of this kind that this one does not bring again goes (backed up)
-        stale = [self.project.root / r for r in old.get("files", {}) if (self.project.root / r) not in targets]
+        # the previous import of this kind that this one does not bring again goes (backed up); not files of this project's own, imported in place (`own`)
+        stale = [] if old.get("own") else [self.project.root / r for r in old.get("files", {}) if (self.project.root / r) not in targets]
         self.project.backup([*stale, *targets])
         for f in stale:
             f.unlink(missing_ok=True)
         for f, t in zip(files, targets):
             if f.resolve() != t.resolve():
                 t.parent.mkdir(parents=True, exist_ok=True)
+                t.unlink(missing_ok=True)
                 shutil.copy2(f, t)
+                t.chmod(t.stat().st_mode | 0o200)  # (the steps write there, also when the files are read-only where they come from)
         return targets
 
     def _write_import_record(self, kind: str, plan, targets: list[Path], more: dict | None = None) -> dict:

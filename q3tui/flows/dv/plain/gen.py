@@ -6,6 +6,7 @@ for every failed check) and one `TC_SUMMARY total=<n> failed=<n>`."""
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 from q3tui.flows.dv.plain.plan import file_name, task_name
@@ -72,6 +73,8 @@ _ROUTINE = re.compile(r"\b(?:task|function)\b([^;]*);")
 _DEFINE = re.compile(r"`define\s+(\w+)(\([^)]*\))?")
 _DECL = re.compile(r"^\s*(?:parameter|localparam|logic|bit|reg|wire|int|integer|byte|shortint|longint|string|event|real|time)\b([^;]*);", re.M)
 _WORD = re.compile(r"`?\b[A-Za-z_]\w*\b")
+_DIRECTIVES = {"include", "define", "undef", "undefineall", "ifdef", "ifndef", "elsif", "else", "endif", "timescale", "default_nettype", "resetall", "line", "pragma",
+               "celldefine", "endcelldefine", "unconnected_drive", "nounconnected_drive", "begin_keywords", "end_keywords", "__FILE__", "__LINE__"}
 
 
 def top_interface(text: str) -> dict[str, str]:
@@ -95,12 +98,22 @@ def top_interface(text: str) -> dict[str, str]:
     return out
 
 
-def interface_changes(before: str, after: str) -> set[str] | None:
-    """The names of tb_top's interface that changed or went (None: nothing found to compare: every test case counts as affected)."""
-    old, new = top_interface(before), top_interface(after)
+def interface_changes(before: str | dict[str, str], after: str) -> set[str] | None:
+    """The names of tb_top's interface that changed or went (None: nothing found to compare: every test case counts as affected). `before`: its text, or
+    its interface as `top_interface` gave it."""
+    old, new = top_interface(before) if isinstance(before, str) else before, top_interface(after)
     if not old:
         return None
     return {n for n, sig in old.items() if new.get(n) != sig}
+
+
+def touched(changed: set[str] | None, test: Path) -> str:
+    """Why a test case file is affected by a tb_top.sv whose interface `changed` ("": it is not): it uses a task, signal or macro whose declaration changed or went,
+    or the interface could not be compared (None)."""
+    if changed is None:
+        return "tb_top.sv was written and its interface could not be compared"
+    used = sorted(changed & identifiers(test.read_text())) if changed and test.is_file() else []
+    return f"uses {', '.join(f'`{u}`' for u in used)}, whose declaration in tb_top.sv changed or went" if used else ""
 
 
 def identifiers(text: str) -> set[str]:
@@ -142,9 +155,27 @@ def compile_defines(option, params: dict[str, str]) -> dict[str, str]:
     return out
 
 
-def defined_params(option) -> set[str]:
-    """The parameters of the configuration that reach the testbench by a define."""
-    return {p for v in option.values() for p in _PARAM.findall(str(v))} if isinstance(option, dict) else set()
+def defined_params(option) -> dict[str, list[str]]:
+    """The parameters of the configuration that a define brings: {parameter: the macros}."""
+    out: dict[str, list[str]] = {}
+    for name, value in option.items() if isinstance(option, dict) else ():
+        for p in _PARAM.findall(str(value)):
+            out.setdefault(p, []).append(str(name))
+    return out
+
+
+def used_macros(tb_dir: Path) -> set[str]:
+    """The macros tb_top.sv and the files next to it take from the compile: they use them, and define them at most as a default (`ifndef NAME …). Not the test cases'."""
+    files = [f for f in tb_dir.rglob("*") if f.suffix in (".sv", ".svh", ".v", ".vh") and f.parent != tb_dir / "tests"] if tb_dir.is_dir() else []
+    texts = [_COMMENT.sub(" ", f.read_text(errors="replace")) for f in files]
+    made = {m.group(1) for t in texts for m in _DEFINE.finditer(t)} - {n for t in texts for n in re.findall(r"`ifndef\s+(\w+)", t)}
+    return {n[1:] for t in texts for n in _WORD.findall(t) if n.startswith("`")} - made - _DIRECTIVES
+
+
+def taken_params(option, used: Collection[str]) -> set[str]:
+    """The parameters a testbench that uses these macros takes by a define: another value of one is compiled, its files stay as they are. (The option alone
+    changes nothing in a testbench that has the value as a number.)"""
+    return {p for p, macros in defined_params(option).items() if set(macros) & set(used)}
 
 
 def step_defines(engine) -> dict[str, str]:

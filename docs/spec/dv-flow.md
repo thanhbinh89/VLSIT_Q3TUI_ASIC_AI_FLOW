@@ -77,8 +77,12 @@ change the expected behavior.
   coding rule, an SDC / synthesis constraint, a document) is **left out by the planner with its reason** (`excluded` in `test_plan.json`, status `excluded` on the Requirements tab):
   it is not uncovered and nothing is asked about it: you review the list with the plan. The gate is human: you review the plan before any file is written; a change
   request or an answer updates it, and `tb` rewrites only the test cases that changed (a scoped change for one stays `[tb:TC-002] …`). The planner answers every update with the whole
-  plan and words entries anew that nothing asked to change: when requirements with another text are all an update is for, and when it is asked for more test cases, an entry that
-  keeps its name, requirements and condition, none of them a changed requirement, stays the one before (`plan.keep_entries`, the log names them).
+  plan, words entries anew that nothing asked to change and may forget one, so it must say which test cases it changed or dropped (`changed`): **every other entry stays as it was**,
+  under the id it had, also when the planner numbers the plan anew (`plan.normalize`, `plan.keep_entries`). An entry with a requirement that changed, went or is new in it is the
+  planner's without being named; when it names nothing, so is a test case that the change request or the new answer names by its id. The log names the entries that were only worded
+  anew and the ones that were dropped. A warning says when an entry was returned with another name, other requirements or another condition, or left out, without being named, and when
+  a change request changed nothing: ask for the change by its id then (`[testplan:TC-002] …`). A requirement left out of simulation stays left out, with its reason, until its text
+  changes or a test case checks it. `--regenerate` takes the plan as the planner returns it.
 - **`tb`**: code writes the result macros, the test includes and the runner; the LLM writes `tb_top.sv` and, in groups, the test case files (only its own files); code checks them
   (`task automatic <name>()`, a `` `TC_CHECK ``, the `// TC-001 | REQ-…` first line) and compiles with the tool role `sim` against `src/rtl` (a missing RTL skips the compile, and
   `simulate` then waits). An error inside the RTL is not fixed by the testbench: it is a question. `run.sh` and `filelist.f` are generated.
@@ -94,6 +98,10 @@ change the expected behavior.
   - A test case: its plan entry, the text of its requirements, the parameters and the answers that concern it. After any write of `tb_top.sv`
     the test cases that use a task, function, signal or macro whose declaration changed or went are written too (`gen.interface_changes`;
     a body-only change touches none). A scoped change request `[tb:TC-002] …`, a missing file or a failed code check writes it as well.
+    A test case that does not apply to this configuration keeps its file: it may apply to the next.
+  - A parameter that the testbench takes by a compile define (the option `defines`, see "Importing a testbench") is no change of either: another value is compiled.
+  - A run that is stopped (an error, Ctrl-C, a kill) is not forgotten: the files a session was at work on are looked at again by the next run, and so are the test cases that use a
+    declaration of `tb_top.sv` that had changed (`writing`, `touched` in the step's meta). The step is out of date as long as one is left.
   - **What an answer concerns**: each tb question records it (`concerns` in `schemas/questions/tb.json`): the test cases the stage that asked
     names (`tc_ids`, `["all"]` for every one), else the test cases of that stage's group; a question of tb_top's stage concerns tb_top (and the
     test cases it names); a compile question everything. A question asked before Q3TUI recorded this concerns tb_top when tb_top's stage
@@ -137,7 +145,24 @@ q3tui --flow dv run
 nearest folder above with a `q3tui.yaml` or a `schemas/test_plan.json`), or `--plan FILE`. What is next to it comes along when it is there: the texts of the requirements and the DUT
 top (`structured_spec.json`), the parameters (in the plan) and the spec sections `tb_top.sv` is built from (that project's `spec/`). All of it is in the import record
 `.q3tui/imports/tb.json`. A testbench of another kind (a UVM environment, a bench of your own) is not taken, nor one for the UVM kind: the summary says why. Without
-a plan the files are imported, the plan is made anew, and files it does not name are removed: the summary warns. Importing again replaces the import before (backed up).
+a plan the files are imported and this project's test plan stays (it is made when there is none): a test case file it does not name is removed (backed up), and the summary says so. A
+test case file that the source project's plan does not name is left out. `tb_top.sv` and the test cases must be UTF-8 text; the copies here can be written, also when the files are
+read-only where they come from.
+
+**What the source project had not done yet.** Its records (`.q3tui/`) say what its plan and its files were made for, when they are there and fit its plan; without them,
+`selected_testplan.json` says which plan entry each test case was last built with. A test case that is behind its plan or its requirements there is out of date here too: the import's
+summary names it, before anything is spent. Answers and change requests its `tb` step has not taken yet are named as well; run it there first when you want them in the files. A
+checkout without records whose spec changed after the testbench was built shows nothing of that: bring the source project up to date first (`q3tui --flow dv status` there).
+
+**Importing again** brings what changed there and leaves what was made here:
+
+- the files replace the ones of the import before (backed up); test case files made here stay, and one that uses a declaration that is another one in the new `tb_top.sv` is written again;
+- an entry of the plan that is as it came the time before stays what this project made of it (changed, dropped); one that changed there is taken, with a warning when it was changed here
+  too;
+- a test case made here stays in the plan while its requirements have the texts they had. When the imported plan now has its number, it is planned again under another (a warning);
+- after the requirements here were corrected (a `structured_spec.json` copied late, a REQ map), the entries that fit now are taken as they are.
+
+To start over with the imported plan and files as they are there, reset the two steps first (`q3tui --flow dv reset testplan`), then import.
 
 **Requirement ids.** `parse` numbers the requirements as it finds them, also when it reads the same spec again: the same id in two projects is not the same requirement by
 itself. The texts are compared (normalised as in "What makes a file stale"):
@@ -145,43 +170,48 @@ itself. The texts are compared (normalised as in "What makes a file stale"):
 | The imported plan's requirement | Here |
 |---|---|
 | same id, same text | the same requirement |
-| same text under another id | that one: the ids of the plan and of the files' first lines are changed by code |
+| same text under another id | that one: the ids of the plan and of the files' first lines are changed by code. Several with one text: each its own when there are as many here; two of theirs may be one here |
 | same id, another text | a changed requirement: the planner updates the plan with it, its test cases are written again |
-| none of these | no requirement here: dropped from its test cases, with a warning |
+| none of these | no requirement here: dropped from its test cases, with a warning. A test case with no requirement left is left out of the plan (its id is not given again) |
 | named in the REQ map | what the map says, whatever the wording |
 
 `--req-map FILE` is a JSON file `{"its REQ id": "this project's REQ id", …}` for requirements that are the same but worded differently. To keep the ids in the first place, copy the source
 project's `schemas/structured_spec.json` into this project's `schemas/` **before the first run of `parse`**: it then updates that list instead of numbering a new one. The import's
 summary and the log of `testplan` say how the ids compare. Without the source project's requirements nothing can be compared: the ids are taken as they are, with a warning.
 
-**`testplan`** takes an imported plan once. Test cases keep their ids, names and descriptions, requirements left out of simulation stay left out when they exist here with the
-same text. The LLM is called for a requirement of a test case that has another text here (an update of the plan with the changes) and for requirements no test case covers (the usual
-"asking for more", new ids after the highest): for neither, no LLM. What the planner only words anew stays as it was imported. `schemas/test_plan.json` marks each test case for your review (`origin`): `imported-kept`,
-`imported-changed` (`origin_note` says what) or `new`; the Tests tab shows it. A change request or an answer updates the plan as ever; the same plan imported again keeps what this
-project made of it; `--regenerate testplan` plans from scratch and leaves the imported plan aside.
+**`testplan`** goes on from the imported plan. Test cases keep their ids, names and descriptions, requirements left out of simulation stay left out when they exist here with the
+same text. The LLM is called for a requirement of a test case that has another text here, for an answer given in this project (both an update of the plan: what the planner does not
+name as changed stays as it was imported) and for requirements no test case covers (the usual "asking for more", new ids after the highest): for none of them, no LLM.
+`schemas/test_plan.json` marks each test case for your review (`origin`): `imported-kept`, `imported-changed` (`origin_note` says what) or `new`; the Tests tab shows it. A change request
+or an answer updates the plan as ever. `--regenerate testplan` before the plan is taken plans from scratch and leaves it aside; afterwards it is a plan of this project like any other.
 
 **`tb`** compares an imported file with what its own project built it from, by the rules of "What makes a file stale", and runs the code checks on it:
 
-- a test case is kept, and recorded as built from the inputs of now, when its plan entry and the texts of its requirements are the ones it was written for, its checks pass
-  and its first line names the requirements of its plan entry there. Else the stage gets the file with the reason (``TC-017: imported, does not pass the checks: …
-  no `TC_CHECK …``, `TC-021: imported; REQ-050 changed`) and changes what it needs. Only the first line gets this project's REQ ids: the ones in its comments and
-  messages stay as they were;
+- a test case is kept, and recorded as built from the inputs of now, when its plan entry and the texts of its requirements are the ones it was written for, its checks pass and its
+  first line names the requirements of its plan entry there. Answers given here before the import were about the testbench there was: they count only for a file that replaces one of its
+  name (the same test case, `tb_top.sv`), and not when they are about a compile. Else the stage gets the file with the reason (``TC-017: imported, does not
+  pass the checks: … no `TC_CHECK …``, `TC-021: imported; REQ-050 changed`) and changes what it needs. Only the first line gets this project's REQ ids: the ones in its comments
+  and messages stay as they were;
 - `tb_top.sv` is kept when it meets the framework contract and nothing it is built from differs; a spec section, a parameter or the DUT top that does is a small session on the file
   (`tb_top_change`); one that breaks the contract is written;
-- another configuration (a parameter with another value) is no reason to write the test cases again: `tb` warns, and `tb_top.sv` gets its small session, unless the parameter reaches the
-  testbench by a compile define (below);
+- another configuration (a parameter with another value) is no reason to write the test cases again: `tb` warns, and `tb_top.sv` gets its small session, unless the testbench takes the
+  parameter by a compile define (below);
 - the compile check runs as ever: an error in an adopted file is a small fix session on it.
+
+What is adopted is on record before anything is written or compiled: a run that is stopped goes on from there.
 
 From then on the files are the project's own: scoped change requests, decision rounds and changed declarations of `tb_top.sv` go where they always go.
 `selected_testplan.json` (`origin`), the Test cases tab and `reports/dv_test_results.md` say for each test case `imported-kept` (the file is the imported one), `written` (it came with the
 import and was written or changed here) or `new`.
 
 **Independence** holds: no stage gets the RTL, adopting is code, and an imported project that lies inside this one is denied to every stage (the folder imported from and the
-project it belongs to). A testbench written elsewhere may look into the DUT past its ports (`u_dut.<instance>.<signal>`): code reports each place (`dut_references` in
-`selected_testplan.json`, a warning, the test report).
+project it belongs to; when nothing marks a project, the folder around `src/tb`). A testbench written elsewhere may look into the DUT past its ports
+(`u_dut.<instance>.<signal>`): code reports each place (`dut_references` in `selected_testplan.json`, a warning, the test report).
 
 **Compile defines.** A testbench may take its configuration from a compile define. The `tb` option `defines` gives them, with `${PARAM}` for a value of `final_config.json`; they go into the compile's
-file lists as `+define+NAME=value` (`tb`, and `simulate` when it compiles), are recorded with the compile result, and a changed one compiles again without writing anything:
+file lists as `+define+NAME=value` (`tb`, and `simulate` when it compiles) and are recorded with the compile result. The planner and the writers are told which parameter comes by which
+macro. Another value of such a parameter is compiled, and nothing is planned or written again, when `tb_top.sv` uses the macro and the test case is an imported one or was written by
+someone who was told. In a testbench that has the value as a number the parameter is a change as ever, whatever the option says:
 
 ```yaml
 pipeline:
@@ -190,8 +220,10 @@ pipeline:
       defines: {TB_DATA_W: "${PARA_DATA_W}", TB_FAST: null}   # null: defined without a value
 ```
 
-The project's own testbench is imported the same way (`q3tui --flow dv import src/tb --kind tb`): in a checkout without `.q3tui/`, whose records say what each file was built from, this
-takes the committed testbench as it is instead of writing it again. Test programs (`src/sw/`) are not part of the import: `prepare` makes them.
+**The project's own testbench, in place** (`q3tui --flow dv import src/tb --kind tb`): in a checkout without `.q3tui/`, whose records say what each file was built from, this takes the
+committed testbench as it is instead of writing it again: it is right for the test plan, the requirements and the answers on file. Where each test case comes from is kept
+(`test_plan.json`). In a project that has its records, they hold for the files this project wrote: what waits for the next run (a requirement, an answer) still does. A file that
+another checkout brought up to date since (a pull) is taken as it is. Test programs (`src/sw/`) are not part of the import: `prepare` makes them.
 
 ## Test programs: the `prepare` step (`flows/dv/prepare/`, kind `dv_prepare`)
 
