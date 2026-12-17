@@ -2015,6 +2015,28 @@ def test_a_changed_requirement_that_waits_is_not_lost_when_a_project_imports_its
     assert any(x.startswith("TC-002: ") and "REQ-002 changed" in x for x in log)
 
 
+def test_what_waits_is_not_lost_either_when_no_run_had_ended_before_the_import_in_place(target, llm, monkeypatch):
+    """The first run wrote TC-001 and stopped at TC-002; an answer about TC-001 came, then the project imported its own testbench."""
+    target.project.save_config_values({"tb": {"tests_per_agent": 1, "parallel": 1}})
+    llm.vlsit_tb_plans = [[dict(c) for c in PLAN]]
+    from q3tui.llm import runtime
+
+    async def second_fails(stage, cfg, emit):
+        if stage.name == "tb_g2":
+            raise runtime.StageError("no connection")
+        return await llm(stage, cfg, emit)
+
+    monkeypatch.setattr(runtime, "run_stage", second_fails)
+    with pytest.raises(Exception, match="no connection|TaskGroup"):
+        run_dv(target)
+    go_on(monkeypatch, llm)
+    tb_question(again(target), "Q-TB1", ["TC-001"])
+    again(target).answer("Q-TB1", "yes, also then")
+    Ops(again(target)).import_files("tb", "src/tb")
+    log = run_dv(target)
+    assert written(llm) == [TC1, TC2] and "TC-001: answer Q-TB1 applies" in log
+
+
 def test_importing_in_place_a_second_time_takes_nothing_for_done_that_came_since(target, source, llm, tmp_path, planner):
     """A checkout takes its testbench, gets an answer and another requirement text, and imports once more before anything ran."""
     imported(target, source)

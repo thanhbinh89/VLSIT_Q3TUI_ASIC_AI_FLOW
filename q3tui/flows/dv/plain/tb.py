@@ -26,7 +26,7 @@ In the step's meta, besides what each file was built from (`top_inputs`, `tc_inp
 - `touched`: the test case files that use a declaration of tb_top.sv that changed since they were written, and why;
 - `top_iface`: the declarations tb_top.sv had before the session that is at work on it;
 - `adopted`, `origins`: the files taken from an import, as they were then; where a file of this project's own came from, when they were taken in place;
-- `files`: the hashes of the files as the step left them.
+- `files`: the hashes of the files as the step left them (each as its session ended).
 """
 
 from __future__ import annotations
@@ -274,6 +274,7 @@ class PlainTb(VlsitStep):
         run.imported = engine.import_record("tb") or {}
         if (imp := tb_imp.plan_of(run.imported)) is not None:
             run.view = tb_imp.view(imp, reqs)
+        meta.setdefault("files", dict(engine.state.step(self.name).outputs))  # (an earlier Q3TUI: the files of its last run)
         run.by_define = tb_gen.defined_params(self.options.get("defines"))
         configs = meta.setdefault("configs", {})
         if before := (meta.get("top_inputs") or {}).get("params"):  # (records of a Q3TUI that did not keep them)
@@ -342,7 +343,8 @@ class PlainTb(VlsitStep):
 
     def _adopt(self, run: _Run, unit: str, path: Path) -> None:
         run.adopted.append(unit)
-        run.meta.setdefault("adopted", {})[unit] = sha256_file(path)  # (the file as it was taken: what is written later is not the imported one)
+        sha = run.meta["files"][run.ctx.project.rel(path)] = sha256_file(path)
+        run.meta.setdefault("adopted", {})[unit] = sha  # (the file as it was taken: what is written later is not the imported one)
 
     def _origin(self, run: _Run, c: dict) -> dict:
         """Where the file of a test case comes from, in a project with an imported testbench: `origin` imported-kept | written (it came with the import
@@ -395,6 +397,7 @@ class PlainTb(VlsitStep):
         run.ctx.engine.save()
         yield
         run.meta["writing"] = [n for n in run.meta["writing"] if n not in names]
+        run.meta["files"].update({run.ctx.project.rel(f): sha256_file(f) for f in files if f.is_file()})
 
     def _taken_here(self, run: _Run) -> set[str]:
         """The parameters tb_top.sv takes by a compile define as it is now: no change of it, it is compiled again."""
