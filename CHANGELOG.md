@@ -62,6 +62,12 @@
 - Compile defines for the plain testbench (FR-DDR-01): the `tb` option `defines` (`{NAME: value or "${PARAM}"}`, values from
   `final_config.json`) goes into the compile's file lists. Another value of a parameter that the testbench takes by one is compiled again
   without the LLM. docs/spec/dv-flow.md.
+- A project in git (FR-DDR-02): a checkout at another place that has `.q3tui/pipeline.json` and `.q3tui/imports/` goes on from where the
+  project was, without running a finished step again. The import records (`.q3tui/imports/<kind>.json`) name the folder imported from, its
+  project and the test plan's file relative to the project, no longer by their absolute path: they hold no path of the machine, and a
+  folder inside the project that was imported from (a reference project with its RTL) is denied to the LLM stages in a copy or another
+  checkout too, where the absolute path pointed at the first one. Records from before are read as they are; nothing goes out of date.
+  What to commit: docs/spec/project-layout.md "A project in git".
 
 ## 0.1.0 — 2026-10 (Beta)
 

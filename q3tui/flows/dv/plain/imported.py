@@ -240,7 +240,7 @@ def bring(project: Project, tb_dir: Path, folder: Path, options: dict, patterns)
     root = source_project(folder, project, tb_dir)
     names, theirs = _settings(root) if root else ({}, [])
     own = root is not None and root == project.root.resolve()
-    more = {"project": str(root or around(folder)), "own": own}
+    more = {"project": project.ref(root or around(folder)), "own": own}
     given = options.get("plan")
     req_map = read_req_map(Path(options["req_map"])) if options.get("req_map") else {}
     file = Path(given) if given else root / names["schemas_dir"] / PLAN if root else None
@@ -260,7 +260,7 @@ def bring(project: Project, tb_dir: Path, folder: Path, options: dict, patterns)
     if root and (root / names["spec_dir"]).is_dir():
         docs = sorted(p for p in (root / names["spec_dir"]).iterdir() if p.is_file() and p.suffix.lower() in SPEC_DOC_EXTS and p.name not in SPEC_CONTROL_FILES)
         sections = tb_in.top_sections(documents(docs, lambda d: os.path.relpath(d, root)), patterns) if docs else None
-    plan.update(file=str(file), requirements=reqs, top=top, sections=sections, req_map=req_map)
+    plan.update(file=project.ref(file), requirements=reqs, top=top, sections=sections, req_map=req_map)
     plan["built"], tb_top = _built(state, file.parent, plan["test_cases"])
     if theirs != list(patterns):  # (it builds its tb_top.sv from other sections than this project would)
         tb_top.pop("sections", None)

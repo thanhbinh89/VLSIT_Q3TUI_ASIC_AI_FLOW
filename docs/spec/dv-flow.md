@@ -220,7 +220,8 @@ pipeline:
       defines: {TB_DATA_W: "${PARA_DATA_W}", TB_FAST: null}   # null: defined without a value
 ```
 
-**The project's own testbench, in place** (`q3tui --flow dv import src/tb --kind tb`): in a checkout without `.q3tui/`, whose records say what each file was built from, this takes the
+**The project's own testbench, in place** (`q3tui --flow dv import src/tb --kind tb`): in a checkout without `.q3tui/` (its state can be kept in git: [project-layout.md](project-layout.md)
+"A project in git"), whose records say what each file was built from, this takes the
 committed testbench as it is instead of writing it again: it is right for the test plan, the requirements and the answers on file. Where each test case comes from is kept
 (`test_plan.json`). In a project that has its records, they hold for the files this project wrote: what waits for the next run (a requirement, an answer) still does. A file that
 another checkout brought up to date since (a pull) is taken as it is. Test programs (`src/sw/`) are not part of the import: `prepare` makes them.

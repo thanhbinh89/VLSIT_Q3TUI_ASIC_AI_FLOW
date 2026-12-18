@@ -88,7 +88,7 @@ def test_an_import_takes_the_testbench_and_the_plan_of_the_project_it_lies_in(ta
     assert sorted(p.name for p in (tb / "tests").iterdir()) == [TC1, TC2]  # (the structure below the testbench folder is kept)
     assert not (tb / "run.sh").exists() and not (tb / "filelist.f").exists()  # (code writes those)
     rec = target.import_record("tb")
-    assert "src/tb/tests/" + TC1 in rec["files"] and rec["project"] == str(source)
+    assert "src/tb/tests/" + TC1 in rec["files"] and rec["project"] == "../x" and (target.project.root / rec["project"]).resolve() == source
     assert [c["tc_id"] for c in rec["plan"]["test_cases"]] == ["TC-001", "TC-002"] and rec["plan"]["requirements"] == REQS
     assert "→ src/tb/" in text and "the tb step adopts" in text and "test_plan.json (2 test cases)" in text
     assert "run.sh" in text and "filelist.f" in text  # (named as left out)

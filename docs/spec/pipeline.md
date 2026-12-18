@@ -61,6 +61,7 @@ How every step follows it:
    stays where it is when the project moves (the user's `~/.q3tui`, a library); a step out
    of date with such inputs says so in `q3tui status` ("inputs hashed by absolute path:
    …", `Engine.path_dependent_inputs`), since a copy of them elsewhere is another input.
+   What a checkout needs to go on from there: [project-layout.md](project-layout.md) "A project in git".
 
 | Step | Update unit | Full regeneration only when |
 |---|---|---|

@@ -1217,7 +1217,8 @@ class Engine:
         return dest
 
     def import_record(self, kind: str) -> dict | None:
-        """What the last import of `kind` brought in: {source, files: {relpath: sha}, at, (rtl) design, (tb) project, plan}."""
+        """What the last import of `kind` brought in: {source, files: {relpath: sha}, at, (rtl) design, (tb) project, plan}. The folders are named
+        relative to the project (`Project.ref`), so the record goes with it to another checkout (docs/spec/project-layout.md "A project in git")."""
         from q3tui.core.project import read_json
 
         return read_json(self.import_record_path(kind), default=None)
@@ -1228,7 +1229,8 @@ class Engine:
     def import_sources(self) -> list[Path]:
         """The folders imported from that lie inside the project, and the project such a folder belongs to: no LLM stage reads them (their
         content is in the project's own folders now; the originals would leak the RTL into the testbench and back). Not a folder that holds
-        the imported files themselves (the project's own `src/tb`, imported in place): its steps write there."""
+        the imported files themselves (the project's own `src/tb`, imported in place): its steps write there. The records name them relative to
+        the project (`Project.ref`; FR-DDR-02: by their absolute path, a checkout at another place denied the folders of the first one)."""
         from q3tui.core.importer import KINDS
 
         root = self.project.root.resolve()
@@ -1237,9 +1239,9 @@ class Engine:
             rec = self.import_record(kind) or {}
             mine = [(root / f).resolve() for f in rec.get("files", {})]
             for src in (rec.get("source"), rec.get("project")):
-                p = Path(src).resolve() if src else root
+                p = (root / src).resolve() if src else root
                 if p != root and p.is_relative_to(root) and p.is_dir() and not any(f.is_relative_to(p) for f in mine):
-                    out.append(Path(src))
+                    out.append(p)
         return list(dict.fromkeys(out))
 
     def import_path(self, path: Path, kinds: set[str] | None = None, options: dict | None = None) -> dict:
@@ -1318,7 +1320,7 @@ class Engine:
     def _write_import_record(self, kind: str, plan, targets: list[Path], more: dict | None = None) -> dict:
         from q3tui.core.project import write_json
 
-        record = {"source": str(plan.root), "files": {self.project.rel(t): sha256_file(t) for t in targets},
+        record = {"source": self.project.ref(plan.root), "files": {self.project.rel(t): sha256_file(t) for t in targets},
                   "at": datetime.now().isoformat(timespec="seconds"), **(more or {})}
         path = self.import_record_path(kind)
         path.parent.mkdir(parents=True, exist_ok=True)
